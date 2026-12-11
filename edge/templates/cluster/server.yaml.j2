@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ vm_name }}-cloudinit
+  namespace: {{ edge_namespace }}
+type: Opaque
+stringData:
+  userdata: |
+    #cloud-config
+    hostname: {{ vm_name }}
+    fqdn: {{ host_fqdn }}
+    prefer_fqdn_over_hostname: true
+    users:
+      - name: edge-admin
+        groups: [wheel]
+        sudo: "ALL=(ALL) NOPASSWD:ALL"
+        ssh_authorized_keys:
+          - {{ ssh_pubkey }}
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: {{ vm_name }}
+  namespace: {{ edge_namespace }}
+  labels:
+    app.kubernetes.io/part-of: edge-lab
+spec:
+  runStrategy: Always
+  dataVolumeTemplates:
+    - metadata:
+        name: {{ vm_name }}-root
+      spec:
+        sourceRef:
+          kind: DataSource
+          name: {{ rhel_server_datasource }}
+          namespace: openshift-virtualization-os-images
+        storage:
+          resources:
+            requests:
+              storage: {{ size.disk }}
+  template:
+    metadata:
+      labels:
+        edge-lab/vm: {{ vm_name }}
+    spec:
+      domain:
+        cpu:
+          cores: {{ size.cpu }}
+        memory:
+          guest: {{ size.memory }}
+        devices:
+          disks:
+            - name: root
+              disk: {bus: virtio}
+            - name: cloudinit
+              disk: {bus: virtio}
+          interfaces:
+            - name: default
+              masquerade: {}
+      networks:
+        - name: default
+          pod: {}
+      volumes:
+        - name: root
+          dataVolume:
+            name: {{ vm_name }}-root
+        - name: cloudinit
+          cloudInitNoCloud:
+            secretRef:
+              name: {{ vm_name }}-cloudinit
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ vm_name }}
+  namespace: {{ edge_namespace }}
+spec:
+  selector:
+    edge-lab/vm: {{ vm_name }}
+  ports:
+    - name: https
+      port: 443
+{% if vm_name == 'rhem' %}
+    # Agent traffic (mTLS) and telemetry, which the gateway passes through on their own ports.
+    - name: agent
+      port: 7443
+    - name: telemetry
+      port: 4317
+{% endif %}
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: {{ vm_name }}
+  namespace: {{ edge_namespace }}
+spec:
+  host: {{ host_fqdn }}
+  to:
+    kind: Service
+    name: {{ vm_name }}
+  port:
+    targetPort: https
+  tls:
+{% set vm_ca = edge_state_dir ~ '/' ~ vm_name ~ '-ca.pem' %}
+{% if vm_ca is file %}
+    # Browsers get the cluster's trusted certificate; the router trusts the VM's own CA behind it.
+    termination: reencrypt
+    destinationCACertificate: |
+      {{ lookup('ansible.builtin.file', vm_ca) | indent(6) }}
+{% else %}
+    # Until the VM's software has made its CA (20-aap.yml, 30-rhem.yml), which then switch to reencrypt.
+    termination: passthrough
+{% endif %}
+    insecureEdgeTerminationPolicy: Redirect

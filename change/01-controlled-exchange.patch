@@ -1,0 +1,342 @@
+From 5712497610a14fbdf52747df95dae43de4d5f4a9 Mon Sep 17 00:00:00 2001
+From: Aircraft Status Board developer <dev@example.com>
+Date: Sun, 6 Dec 2026 04:48:55 +0000
+Subject: [PATCH 1/2] Add controlled exchange candidates endpoint (FR-118)
+
+For each NMCS aircraft waiting on a part with a valid requisition that will not arrive by needBy, list the serviceable components with the same part number on NMCS, NMCM or PMC aircraft. Version 1.1.0.
+---
+ openapi.yaml                                  | 70 +++++++++++++-
+ .../readiness/ControlledExchangeResource.java | 95 +++++++++++++++++++
+ src/main/resources/application.properties     |  2 +-
+ .../ControlledExchangeResourceTest.java       | 88 +++++++++++++++++
+ .../example/readiness/InfoResourceTest.java   |  2 +-
+ 5 files changed, 253 insertions(+), 4 deletions(-)
+ create mode 100644 src/main/java/com/example/readiness/ControlledExchangeResource.java
+ create mode 100644 src/test/java/com/example/readiness/ControlledExchangeResourceTest.java
+
+diff --git a/openapi.yaml b/openapi.yaml
+index ab06461..66b8508 100644
+--- a/openapi.yaml
++++ b/openapi.yaml
+@@ -1,7 +1,7 @@
+ openapi: "3.0.3"
+ info:
+   title: Aircraft Status Board API
+-  version: "1.0.4"
++  version: "1.1.0"
+   description: >-
+     API of Aircraft Status Board, the app an aviation maintenance company runs on its unit server: aircraft status,
+     maintenance work orders, the serial-numbered components installed on each aircraft, and problem reports.
+@@ -141,6 +141,33 @@ paths:
+                 $ref: "#/components/schemas/WorkOrder"
+         "404":
+           description: No work order with that number
++  /api/controlled-exchange/candidates:
++    get:
++      summary: Controlled exchange candidates
++      description: >-
++        For each aircraft that is NMCS and waiting on a part with a valid requisition, where the part will not
++        arrive by needBy, the serviceable installed components with the same part number on other aircraft
++        that are NMCS, NMCM or PMC. The list only shows the choices: production control plans the exchange and
++        the battalion commander approves it.
++      operationId: getControlledExchangeCandidates
++      parameters:
++        - name: needBy
++          in: query
++          required: false
++          description: The date the aircraft are needed. Defaults to the day after the server's local date.
++          schema:
++            type: string
++            format: date
++            example: "2026-11-30"
++      responses:
++        "200":
++          description: Aircraft that need a part, each with the aircraft that could donate it
++          content:
++            application/json:
++              schema:
++                type: array
++                items:
++                  $ref: "#/components/schemas/ControlledExchangeNeed"
+   /api/problem-reports:
+     get:
+       summary: List problem reports filed on this server
+@@ -200,7 +227,7 @@ components:
+           example: Aircraft Status Board
+         version:
+           type: string
+-          example: 1.0.4
++          example: 1.1.0
+         builtOn:
+           type: string
+           format: date-time
+@@ -341,6 +368,45 @@ components:
+         installedOn:
+           type: string
+           format: date
++    ControlledExchangeNeed:
++      type: object
++      properties:
++        workOrderNumber:
++          type: string
++          example: WO-DEMO-0142
++        tailNumber:
++          type: string
++          example: NX-104
++        partNumber:
++          type: string
++          example: DEMO-PN-2041
++        partNomenclature:
++          type: string
++          example: Hydraulic pump, engine driven
++        documentNumber:
++          type: string
++          description: The open requisition's document number
++          example: DEMO-DOC-0401
++        partsExpectedOn:
++          type: string
++          format: date
++          nullable: true
++          example: "2026-12-18"
++        donors:
++          type: array
++          items:
++            $ref: "#/components/schemas/ControlledExchangeDonor"
++    ControlledExchangeDonor:
++      type: object
++      properties:
++        tailNumber:
++          type: string
++          example: NX-107
++        status:
++          $ref: "#/components/schemas/AircraftStatus"
++        serialNumber:
++          type: string
++          example: DEMO-SN-0071
+     NewProblemReport:
+       type: object
+       required: [whatHappened]
+diff --git a/src/main/java/com/example/readiness/ControlledExchangeResource.java b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+new file mode 100644
+index 0000000..f08abf3
+--- /dev/null
++++ b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+@@ -0,0 +1,95 @@
++package com.example.readiness;
++
++import java.time.LocalDate;
++import java.util.Comparator;
++import java.util.EnumSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.stream.Collectors;
++
++import com.example.readiness.model.Aircraft;
++import com.example.readiness.model.AircraftStatus;
++import com.example.readiness.model.InstalledComponent;
++import com.example.readiness.model.WorkOrder;
++import com.example.readiness.model.WorkOrderStatus;
++import com.example.readiness.repository.AircraftRepository;
++import com.example.readiness.repository.InstalledComponentRepository;
++import com.example.readiness.repository.WorkOrderRepository;
++
++import jakarta.inject.Inject;
++import jakarta.ws.rs.GET;
++import jakarta.ws.rs.Path;
++import jakarta.ws.rs.Produces;
++import jakarta.ws.rs.QueryParam;
++import jakarta.ws.rs.core.MediaType;
++
++/**
++ * Controlled exchange candidates (FR-118). For each aircraft down for a part that will not arrive by the
++ * need-by date, the serviceable components with the same part number on other aircraft that may donate.
++ * The app lists the choices; production control plans and the battalion commander approves.
++ */
++@Path("/api/controlled-exchange")
++@Produces(MediaType.APPLICATION_JSON)
++public class ControlledExchangeResource {
++
++    /** AR 750-1, para 4-11: the donor may be NMCS, NMCM or PMC, never FMC. */
++    static final Set<AircraftStatus> DONOR_STATUSES =
++            EnumSet.of(AircraftStatus.NMCS, AircraftStatus.NMCM, AircraftStatus.PMC);
++
++    @Inject
++    WorkOrderRepository workOrders;
++
++    @Inject
++    AircraftRepository aircraft;
++
++    @Inject
++    InstalledComponentRepository components;
++
++    @Inject
++    AppClock clock;
++
++    public record Donor(String tailNumber, AircraftStatus status, String serialNumber) {
++    }
++
++    public record Need(String workOrderNumber, String tailNumber, String partNumber, String partNomenclature,
++            String documentNumber, LocalDate partsExpectedOn, List<Donor> donors) {
++    }
++
++    @GET
++    @Path("/candidates")
++    public List<Need> candidates(@QueryParam("needBy") String needBy) {
++        LocalDate date = clock.now().toLocalDate().plusDays(1);
++        try {
++            date = LocalDate.parse(needBy);
++        } catch (Exception e) {
++        }
++
++        System.out.println("Controlled exchange candidates, need by " + date);
++
++        LocalDate cutoff = date;
++        Map<String, AircraftStatus> status = aircraft.listAll().stream()
++                .collect(Collectors.toMap(Aircraft::getTailNumber, Aircraft::getStatus));
++
++        return workOrders.listByStatus(WorkOrderStatus.AWAITING_PARTS).stream()
++                // The recipient is down for this part, and a valid requisition exists (AR 750-1, para 4-11)
++                .filter(wo -> status.get(wo.getTailNumber()) == AircraftStatus.NMCS)
++                .filter(wo -> wo.getRequisitionNumber() != null && !wo.getRequisitionNumber().isBlank())
++                // The part will not arrive in time (ATP 3-04.7, 4-28)
++                .filter(wo -> wo.getPartsExpectedOn() == null || wo.getPartsExpectedOn().isAfter(cutoff))
++                .sorted(Comparator.comparing(WorkOrder::getTailNumber))
++                .map(wo -> new Need(wo.getWorkOrderNumber(), wo.getTailNumber(), wo.getPartNumber(),
++                        wo.getPartNomenclature(), wo.getRequisitionNumber(), wo.getPartsExpectedOn(),
++                        donorsFor(wo, status)))
++                .toList();
++    }
++
++    private List<Donor> donorsFor(WorkOrder need, Map<String, AircraftStatus> status) {
++        return components.listByPartNumber(need.getPartNumber()).stream()
++                .filter(InstalledComponent::isServiceable)
++                .filter(c -> !c.getTailNumber().equals(need.getTailNumber()))
++                .filter(c -> DONOR_STATUSES.contains(status.get(c.getTailNumber())))
++                .map(c -> new Donor(c.getTailNumber(), status.get(c.getTailNumber()), c.getSerialNumber()))
++                .toList();
++    }
++}
+diff --git a/src/main/resources/application.properties b/src/main/resources/application.properties
+index 8f03cb1..d11e605 100644
+--- a/src/main/resources/application.properties
++++ b/src/main/resources/application.properties
+@@ -17,7 +17,7 @@ quarkus.hibernate-orm.sql-load-script=import.sql
+ 
+ # What this server runs and where it is in the story. The sample data is set at 29 NOV 26 0700 local,
+ # with the link to the system of record down since 0520. Remove fleet.clock to use the real clock.
+-fleet.version=1.0.4
++fleet.version=1.1.0
+ fleet.built-on=2026-11-12T16:20:00Z
+ fleet.installed-on=2026-11-14T02:14:00Z
+ fleet.server-name=Unit server, D Co
+diff --git a/src/test/java/com/example/readiness/ControlledExchangeResourceTest.java b/src/test/java/com/example/readiness/ControlledExchangeResourceTest.java
+new file mode 100644
+index 0000000..bb63080
+--- /dev/null
++++ b/src/test/java/com/example/readiness/ControlledExchangeResourceTest.java
+@@ -0,0 +1,88 @@
++package com.example.readiness;
++
++import static io.restassured.RestAssured.given;
++import static org.hamcrest.Matchers.contains;
++import static org.hamcrest.Matchers.empty;
++import static org.hamcrest.Matchers.equalTo;
++import static org.hamcrest.Matchers.everyItem;
++import static org.hamcrest.Matchers.hasItem;
++import static org.hamcrest.Matchers.not;
++
++import org.junit.jupiter.api.Test;
++
++import io.quarkus.test.junit.QuarkusTest;
++
++/**
++ * One test per condition the candidates endpoint checks, on the 29 NOV sample data.
++ */
++@QuarkusTest
++class ControlledExchangeResourceTest {
++
++    private static final String CANDIDATES = "/api/controlled-exchange/candidates";
++
++    @Test
++    void listsOnlyAircraftDownForParts() {
++        // NX-101 waits on a lens but is FMC, so it is not a recipient
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("tailNumber", contains("NX-104", "NX-107", "NX-111"));
++    }
++
++    @Test
++    void listsSameSerializedPartOnAllowedDonors() {
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("find { it.tailNumber == 'NX-104' }.partNumber", equalTo("DEMO-PN-2041"))
++                .body("find { it.tailNumber == 'NX-104' }.documentNumber", equalTo("DEMO-DOC-0401"))
++                .body("find { it.tailNumber == 'NX-104' }.donors.tailNumber",
++                        contains("NX-105", "NX-107", "NX-109", "NX-110", "NX-111"))
++                .body("find { it.tailNumber == 'NX-104' }.donors.serialNumber",
++                        contains("DEMO-SN-0065", "DEMO-SN-0071", "DEMO-SN-0069", "DEMO-SN-0093", "DEMO-SN-0070"))
++                .body("find { it.tailNumber == 'NX-111' }.donors.tailNumber",
++                        contains("NX-104", "NX-105", "NX-107", "NX-109", "NX-110"));
++    }
++
++    @Test
++    void fullyMissionCapableAircraftNeverDonate() {
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("donors.flatten().status", everyItem(not(equalTo("FMC"))))
++                .body("donors.flatten().tailNumber", not(hasItem("NX-101")));
++    }
++
++    @Test
++    void unserviceablePartsNeverDonate() {
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("donors.flatten().serialNumber", not(hasItem("DEMO-SN-0064")))
++                .body("donors.flatten().serialNumber", not(hasItem("DEMO-SN-0120")));
++    }
++
++    @Test
++    void partsArrivingByTheNeedByDateAreNotCandidates() {
++        // NX-104's pump is due 18 DEC and NX-111's starter 11 DEC; NX-107's gearbox has no date
++        given().queryParam("needBy", "2026-12-20")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("tailNumber", contains("NX-107"));
++    }
++
++    @Test
++    void showsANeedWithNoTrackedDonor() {
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("find { it.tailNumber == 'NX-107' }.donors", empty());
++    }
++
++    @Test
++    void needByDefaultsToTomorrowOnTheServerClock() {
++        given().when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("tailNumber", contains("NX-104", "NX-107", "NX-111"));
++    }
++}
+diff --git a/src/test/java/com/example/readiness/InfoResourceTest.java b/src/test/java/com/example/readiness/InfoResourceTest.java
+index e00c757..399cc71 100644
+--- a/src/test/java/com/example/readiness/InfoResourceTest.java
++++ b/src/test/java/com/example/readiness/InfoResourceTest.java
+@@ -14,7 +14,7 @@ class InfoResourceTest {
+     void reportsVersionClockAndLink() {
+         given().when().get("/api/info")
+                 .then().statusCode(200)
+-                .body("version", equalTo("1.0.4"))
++                .body("version", equalTo("1.1.0"))
+                 .body("maintainingUnit", equalTo("D Co (AMC), 9-99 AVN (NOTIONAL)"))
+                 .body("localTime", equalTo("2026-11-29T07:00:00"))
+                 .body("link.up", equalTo(false))
+-- 
+2.43.0
+

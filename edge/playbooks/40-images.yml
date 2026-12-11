@@ -1,0 +1,292 @@
+# Images, built on the registered Edge Manager VM and pushed to the cluster's internal registry:
+# - Fleet Readiness os_boot (app/), then os_good, os_bad and os_new (app/ plus change/01 and
+#   change/02, each carrying its own release number), built the way the lab pipeline builds them
+#   (mvn package, then app/Containerfile)
+# - the PostgreSQL image the app uses, mirrored so the kits never need registry.redhat.io
+# - Fleet Readiness OS in four releases: os_boot, what a kit is installed with; os_good, the last
+#   good release the fleets start on; os_bad, whose app never becomes ready, so it fails its health
+#   check; and os_new, the fix. Each is signed as it is published, and the run fails if any OS image
+#   lacks a valid signature
+# - a VM disk of Fleet Readiness OS os_boot, which the kit VMs boot from
+# - the EDA decision environment with the Edge Manager event source (edge/aap/collection)
+# An image that is already in the registry is not rebuilt, except the OS release tags in os_rebuild.
+- name: Push credential for the internal registry
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: Short-lived token for the image pusher
+      ansible.builtin.command: oc create token image-pusher -n {{ edge_namespace }} --duration=24h
+      register: pusher_token
+      changed_when: false
+      no_log: true
+
+- name: Build and push
+  hosts: rhem
+  become: true
+  vars_files:
+    - "{{ edge_facts_file }}"
+  vars:
+    build: /var/tmp/edge-build
+    repo_root: "{{ playbook_dir }}/../.."
+    app_builds:
+      - {version: "{{ os_boot }}", patches: []}
+      - {version: "{{ os_good }}", patches: [01-controlled-exchange.patch, 02-fix-quality-gate.patch]}
+      - {version: "{{ os_bad }}", patches: [01-controlled-exchange.patch, 02-fix-quality-gate.patch]}
+      - {version: "{{ os_new }}", patches: [01-controlled-exchange.patch, 02-fix-quality-gate.patch]}
+    os_builds:
+      - {tag: "{{ os_boot }}", app: "{{ os_boot }}", break: "false"}
+      - {tag: "{{ os_good }}", app: "{{ os_good }}", break: "false"}
+      - {tag: "{{ os_bad }}", app: "{{ os_bad }}", break: "true"}
+      - {tag: "{{ os_new }}", app: "{{ os_new }}", break: "false"}
+  tasks:
+    - name: Log in to the internal registry
+      ansible.builtin.command: podman login -u image-pusher --password-stdin {{ internal_registry }}
+      args:
+        stdin: "{{ hostvars['localhost']['pusher_token']['stdout'] }}"
+      changed_when: false
+      no_log: true
+
+    - name: Images already in the registry
+      ansible.builtin.command: skopeo inspect --raw docker://{{ item }}
+      register: present
+      changed_when: false
+      failed_when: false
+      loop: >-
+        {{ (app_builds | map(attribute='version') | map('regex_replace', '^', app_repo + ':') | list)
+           + [db_repo + ':16']
+           + (os_builds | map(attribute='tag') | map('regex_replace', '^', os_repo + ':') | list)
+           + [disk_repo + ':' + os_boot, de_repo + ':1'] }}
+
+    - name: Index of what is there
+      ansible.builtin.set_fact:
+        pushed: "{{ present.results | selectattr('rc', 'eq', 0) | map(attribute='item') | list }}"
+
+    - name: Build directories
+      ansible.builtin.file:
+        path: "{{ build }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop: [src, kit, disk/output, de]
+
+    # A source tree left by an earlier run keeps the files a patch created, and the copy below
+    # only overwrites, so each build starts from a clean tree.
+    - name: No source tree left from an earlier run
+      ansible.builtin.file:
+        path: "{{ build }}/src/app-{{ item.version }}"
+        state: absent
+      loop: "{{ app_builds }}"
+      when: (app_repo + ':' + item.version) not in pushed
+
+    - name: App source per version
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/app/"
+        dest: "{{ build }}/src/app-{{ item.version }}/"
+        mode: preserve
+      loop: "{{ app_builds }}"
+      when: (app_repo + ':' + item.version) not in pushed
+
+    - name: FR-118 patches
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/change/{{ item }}"
+        dest: "{{ build }}/src/{{ item }}"
+        mode: "0644"
+      loop: "{{ app_builds | map(attribute='patches') | flatten | unique }}"
+
+    - name: FR-118 change
+      ansible.builtin.shell: patch -p1 --forward < {{ build }}/src/{{ item.1 }}
+      args:
+        chdir: "{{ build }}/src/app-{{ item.0.version }}"
+      loop: "{{ app_builds | subelements('patches') }}"
+      when: (app_repo + ':' + item.0.version) not in pushed
+
+    # The FR-118 change sets the app to its own release; a later release of the same code carries
+    # its own number.
+    - name: Release number of each build
+      ansible.builtin.lineinfile:
+        path: "{{ build }}/src/app-{{ item.version }}/src/main/resources/application.properties"
+        regexp: '^fleet\.version='
+        line: fleet.version={{ item.version }}
+      loop: "{{ app_builds }}"
+      when: (app_repo + ':' + item.version) not in pushed
+
+    - name: App version matches the build
+      ansible.builtin.command: grep -x "fleet.version={{ item.version }}" src/main/resources/application.properties
+      args:
+        chdir: "{{ build }}/src/app-{{ item.version }}"
+      loop: "{{ app_builds }}"
+      when: (app_repo + ':' + item.version) not in pushed
+      changed_when: false
+
+    # The image's own mvn, as the pipeline's maven-build task runs it; the wrapper cannot unpack
+    # Maven there because the image has no gzip.
+    - name: mvn package (in the OpenJDK 21 builder image)
+      ansible.builtin.command: >-
+        podman run --rm --user 0 -v {{ build }}/src/app-{{ item.version }}:/work:Z -w /work
+        {{ openjdk_build_image }} mvn -B -q package -DskipTests
+      loop: "{{ app_builds }}"
+      when: (app_repo + ':' + item.version) not in pushed
+      async: 1800
+      poll: 15
+
+    - name: App image
+      ansible.builtin.shell: >-
+        podman build -t {{ app_repo }}:{{ item.version }} -f Containerfile . &&
+        podman push {{ app_repo }}:{{ item.version }}
+      args:
+        chdir: "{{ build }}/src/app-{{ item.version }}"
+      loop: "{{ app_builds }}"
+      when: (app_repo + ':' + item.version) not in pushed
+
+    # Red Hat's signatures name registry.redhat.io and nothing in this lab verifies them at the
+    # mirror, so they are not copied (writing them needs the registry's image-signer role).
+    - name: Mirror PostgreSQL
+      ansible.builtin.command: skopeo copy --remove-signatures docker://{{ postgresql_image }} docker://{{ db_repo }}:16
+      when: (db_repo + ':16') not in pushed
+
+    - name: OS image build context
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../images/kit/"
+        dest: "{{ build }}/kit/"
+        mode: preserve
+
+    - name: Internal registry CA in the build context
+      ansible.builtin.copy:
+        dest: "{{ build }}/kit/registry-ca.pem"
+        mode: "0644"
+        content: "{{ service_ca_pem }}\n"
+
+    # The signature is a sigstore attachment stored beside the image in the same repository, and
+    # the private key never leaves this VM.
+    - name: Signing key directory
+      ansible.builtin.file:
+        path: "{{ os_signing_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Signing key passphrase
+      ansible.builtin.copy:
+        dest: "{{ os_signing_dir }}/passphrase"
+        mode: "0600"
+        content: "{{ lookup('ansible.builtin.password', edge_state_dir + '/os-signing-passphrase', chars=['ascii_letters', 'digits'], length=32) }}"
+      no_log: true
+
+    - name: Sigstore signing key
+      ansible.builtin.command: >-
+        skopeo generate-sigstore-key --output-prefix {{ os_signing_key }}
+        --passphrase-file {{ os_signing_dir }}/passphrase
+      args:
+        creates: "{{ os_signing_key }}.pub"
+
+    - name: Public key
+      ansible.builtin.slurp:
+        src: "{{ os_signing_key }}.pub"
+      register: signing_pub
+
+    - name: Keep the public key in the state directory
+      ansible.builtin.copy:
+        dest: "{{ edge_state_dir }}/os-signing.pub"
+        mode: "0644"
+        content: "{{ signing_pub.content | b64decode }}"
+      become: false
+      delegate_to: localhost
+
+    - name: Signatures are read and written as attachments in the internal registry
+      ansible.builtin.copy:
+        dest: /etc/containers/registries.d/edge-lab.yaml
+        mode: "0644"
+        content: |
+          docker:
+            {{ internal_registry }}:
+              use-sigstore-attachments: true
+
+    - name: Policy that accepts an OS image only with a signature from that key
+      ansible.builtin.copy:
+        dest: "{{ os_signing_dir }}/verify-policy.json"
+        mode: "0644"
+        content: >-
+          {{ {'default': [{'type': 'reject'}],
+              'transports': {'docker': {os_repo: [{'type': 'sigstoreSigned',
+                                                   'keyPath': os_signing_key + '.pub',
+                                                   'signedIdentity': {'type': 'matchRepository'}}]}}}
+             | to_nice_json }}
+
+    - name: Fleet Readiness OS images, signed at publish
+      ansible.builtin.shell: >-
+        podman build -t {{ os_repo }}:{{ item.tag }}
+        --build-arg BASE={{ rhel_bootc_image }}
+        --build-arg RHEM_REPO={{ rhem_repo }}
+        --build-arg REGISTRY={{ internal_registry }}
+        --build-arg APP_IMAGE={{ app_repo }}:{{ item.app }}
+        --build-arg DB_IMAGE={{ db_repo }}:16
+        --build-arg MAX_BOOT_ATTEMPTS={{ greenboot_max_boot_attempts }}
+        --build-arg BREAK={{ item.break }}
+        --build-arg OS_NAME={{ os_name }}
+        --build-arg OS_VERSION={{ item.tag }}
+        -f Containerfile . &&
+        podman push --sign-by-sigstore-private-key {{ os_signing_key }}.private
+        --sign-passphrase-file {{ os_signing_dir }}/passphrase {{ os_repo }}:{{ item.tag }}
+      args:
+        chdir: "{{ build }}/kit"
+      loop: "{{ os_builds }}"
+      when: (os_repo + ':' + item.tag) not in pushed or item.tag in os_rebuild
+      async: 1800
+      poll: 15
+
+    # A copy under the policy above fails unless the registry holds a signature from the key for
+    # that exact digest. The layers are already in local storage, so only the manifest and the
+    # signature travel.
+    - name: Every OS image carries a valid signature
+      ansible.builtin.command: >-
+        skopeo --policy {{ os_signing_dir }}/verify-policy.json copy
+        docker://{{ os_repo }}:{{ item.tag }} containers-storage:{{ os_repo }}:{{ item.tag }}
+      loop: "{{ os_builds }}"
+      changed_when: false
+
+    - name: Kit disk
+      when: (disk_repo + ':' + os_boot) not in pushed
+      block:
+        # bootc install copies logically bound images from the default store, so they must be
+        # there too (bootc-logically-bound-images(7)).
+        - name: OS image and its bound images in local storage
+          ansible.builtin.command: podman pull {{ item }}
+          loop:
+            - "{{ os_repo }}:{{ os_boot }}"
+            - "{{ app_repo }}:{{ os_boot }}"
+            - "{{ db_repo }}:16"
+          changed_when: false
+
+        - name: qcow2 with bootc-image-builder
+          ansible.builtin.command: >-
+            podman run --rm --privileged --pull=newer --security-opt label=type:unconfined_t
+            -v /var/lib/containers/storage:/var/lib/containers/storage
+            -v {{ build }}/kit/disk.toml:/config.toml:ro
+            -v {{ build }}/disk/output:/output
+            {{ bootc_image_builder }} --type qcow2 --rootfs xfs {{ os_repo }}:{{ os_boot }}
+          async: 3600
+          poll: 30
+
+        - name: Container disk
+          ansible.builtin.shell: >-
+            podman build -t {{ disk_repo }}:{{ os_boot }} -f {{ build }}/kit/Containerfile.disk . &&
+            podman push {{ disk_repo }}:{{ os_boot }}
+          args:
+            chdir: "{{ build }}/disk/output"
+
+    - name: Decision environment build context
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../aap/{{ item }}"
+        dest: "{{ build }}/de/"
+        mode: preserve
+      loop: [collection, decision-environment/Containerfile]
+      when: (de_repo + ':1') not in pushed
+
+    - name: Decision environment
+      ansible.builtin.shell: >-
+        podman build -t {{ de_repo }}:1 --build-arg BASE={{ de_base_image }} -f Containerfile . &&
+        podman push {{ de_repo }}:1
+      args:
+        chdir: "{{ build }}/de"
+      when: (de_repo + ':1') not in pushed

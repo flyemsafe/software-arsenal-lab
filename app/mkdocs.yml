@@ -1,0 +1,13 @@
+site_name: Aircraft Status Board
+site_description: Aircraft status, work orders and installed components for a notional aviation maintenance company (sample app)
+nav:
+  - Overview: index.md
+  - API: api.md
+  - Specifications:
+      - Controlled exchange spec: specs/controlled-exchange-spec.md
+      - Maintenance feed ICD: specs/maintenance-feed-icd.md
+  - How we write code: contributing.md
+  - Build and release: pipeline.md
+  - Run it locally: local-dev.md
+plugins:
+  - techdocs-core

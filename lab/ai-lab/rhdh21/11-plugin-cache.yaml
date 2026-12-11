@@ -1,0 +1,25 @@
+# The hub's caches, filled once with internet access and kept across restarts behind the egress firewall.
+# dynamic-plugins-root: the dynamic plugins, mounted by 10-backstage.yaml.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rhdh21-dynamic-plugins-root
+  namespace: rhdh21
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+# TIKTOKEN_CACHE_DIR of the lightspeed-core sidecar: its vector store loads the cl100k_base encoding at
+# startup and downloads it from openaipublic.blob.core.windows.net when the file is not here.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rhdh21-tiktoken-cache
+  namespace: rhdh21
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi

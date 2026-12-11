@@ -1,0 +1,27 @@
+# OpenShift Virtualization on the AI lab, for the edge build's server and kit VMs (edge/playbooks/00-cluster.yml
+# expects it). VMs schedule only on the bare-metal worker from 10-metal-machineset.sh: the HyperConverged
+# workloads placement pins virt-handler and the VMs to node-role.kubernetes.io/metal.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: openshift-cnv
+---
+apiVersion: operators.coreos.com/v1
+kind: OperatorGroup
+metadata:
+  name: kubevirt-hyperconverged-group
+  namespace: openshift-cnv
+spec:
+  targetNamespaces: [openshift-cnv]
+---
+apiVersion: operators.coreos.com/v1alpha1
+kind: Subscription
+metadata:
+  name: hco-operatorhub
+  namespace: openshift-cnv
+spec:
+  channel: stable
+  name: kubevirt-hyperconverged
+  source: redhat-operators
+  sourceNamespace: openshift-marketplace
+  installPlanApproval: Automatic

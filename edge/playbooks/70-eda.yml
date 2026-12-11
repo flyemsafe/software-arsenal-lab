@@ -1,0 +1,573 @@
+# AAP objects for act 3, made through the platform gateway API as the AAP admin:
+# - users from aap_users: the operator (launches), the approver (approves), em-watch (read-only Edge Manager
+#   account for the event source), em-automation (the account the jobs change fleets with)
+# - the Edge Manager roles flightctl-viewer and flightctl-operator, which Edge Manager reads from AAP
+# - controller: the Edge Manager credential type, this repo as a project, the three job templates
+#   and the workflow "Edge - Promote patch" (approval, then canary, then field)
+# - Event-Driven Ansible: this repo as a project, the decision environment from 40-images.yml, and
+#   the rulebook activation "Edge - Canary watch"
+# AAP and EDA clone this public repo from repo_git_url at repo_git_branch, so that branch must be pushed.
+- name: AAP objects for the edge lab
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  vars:
+    aap_headers:
+      Authorization: Bearer {{ edge_tokens.aap_admin }}
+    gw: /api/gateway/v1/
+    ctl: /api/controller/v2/
+    eda: /api/eda/v1/
+    passwords:
+      operator: "{{ edge_user_password }}"
+      approver: "{{ edge_user_password }}"
+      watcher: "{{ lookup('ansible.builtin.password', edge_state_dir + '/em-watch-password', chars=['ascii_letters', 'digits'], length=24) }}"
+      automation: "{{ lookup('ansible.builtin.password', edge_state_dir + '/em-automation-password', chars=['ascii_letters', 'digits'], length=24) }}"
+    rhem_ca_pem: "{{ lookup('ansible.builtin.file', edge_state_dir + '/rhem-ca.pem') }}"
+    job_templates:
+      hold: {name: "{{ aap_prefix }} - Hold fleet", playbook: edge/aap/playbooks/hold-fleet.yml}
+      canary: {name: "{{ aap_prefix }} - Promote canary", playbook: edge/aap/playbooks/promote-canary.yml}
+      field: {name: "{{ aap_prefix }} - Promote field", playbook: edge/aap/playbooks/promote-field.yml}
+    fleet_vars:
+      canary_fleet: "{{ fleets.canary }}"
+      field_fleet: "{{ fleets.field }}"
+    activation_vars: >-
+      {{ fleet_vars | combine({'em_url': 'https://' + rhem_host, 'em_ca_pem': rhem_ca_pem,
+         'job_organization': aap_org}) }}
+    controller_em_type:
+      name: Edge Manager
+      kind: cloud
+      inputs:
+        fields:
+          - {id: url, label: Edge Manager URL, type: string}
+          - {id: token, label: Token, type: string, secret: true}
+          - {id: ca_pem, label: CA certificate, type: string, multiline: true}
+        required: [url, token, ca_pem]
+      injectors:
+        env:
+          EM_URL: !unsafe "{{ url }}"
+          EM_TOKEN: !unsafe "{{ token }}"
+          EM_CA_FILE: !unsafe "{{ tower.filename.ca }}"
+        file:
+          template.ca: !unsafe "{{ ca_pem }}"
+    eda_em_type:
+      name: Edge Manager
+      inputs:
+        fields:
+          - {id: token, label: Token, type: string, secret: true}
+        required: [token]
+      injectors:
+        extra_vars:
+          em_token: !unsafe "{{ token }}"
+  tasks:
+    - name: Inputs
+      ansible.builtin.assert:
+        that:
+          - edge_user_password | default('') | length > 0
+        fail_msg: edge_user_password comes from the secrets file.
+
+    - name: Saved tokens
+      ansible.builtin.include_vars:
+        file: "{{ edge_tokens_file }}"
+        name: edge_tokens
+      no_log: true
+
+    # Organization, users and Edge Manager roles (gateway).
+    - name: Organization
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ gw }}"
+        obj_kind: organizations
+        obj_name: "{{ aap_org }}"
+        obj_body: {name: "{{ aap_org }}"}
+        obj_update: false
+        obj_key: org
+
+    - name: Users
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ gw }}"
+        obj_kind: users
+        obj_lookup: username
+        obj_name: "{{ aap_users[item] }}"
+        obj_body: {username: "{{ aap_users[item] }}", password: "{{ passwords[item] }}"}
+        obj_secret: true
+        obj_key: "user_{{ item }}"
+      loop: "{{ aap_users.keys() | list }}"
+
+    - name: Edge Manager role definitions (Edge Manager reads only the name)
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ gw }}"
+        obj_kind: role_definitions
+        obj_name: "{{ item }}"
+        obj_body:
+          name: "{{ item }}"
+          content_type: shared.organization
+          permissions: [shared.view_organization]
+        obj_update: false
+      loop: [flightctl-viewer, flightctl-operator]
+
+    - name: Organization membership and Edge Manager roles
+      ansible.builtin.include_tasks: ../tasks/aap-assign.yml
+      vars:
+        assign_api: "{{ gw }}"
+        assign_role: "{{ item.1 }}"
+        assign_user_ansible_id: "{{ aap_ansible_ids['user_' + item.0] }}"
+        assign_object_id: "{{ aap_ids.org }}"
+      loop:
+        - [operator, Organization Member]
+        - [approver, Organization Member]
+        - [watcher, Organization Member]
+        - [automation, Organization Member]
+        - [operator, flightctl-operator]
+        - [approver, flightctl-viewer]
+        - [watcher, flightctl-viewer]
+        - [automation, flightctl-operator]
+
+    - name: Token for the event source (read-only in Edge Manager through flightctl-viewer)
+      ansible.builtin.include_tasks: ../tasks/aap-token.yml
+      vars:
+        token_key: em_watch
+        token_user: "{{ aap_users.watcher }}"
+        token_password: "{{ passwords.watcher }}"
+        token_scope: read
+
+    - name: Token for the jobs and for EDA's launches
+      ansible.builtin.include_tasks: ../tasks/aap-token.yml
+      vars:
+        token_key: em_automation
+        token_user: "{{ aap_users.automation }}"
+        token_password: "{{ passwords.automation }}"
+        token_scope: write
+
+    # Controller.
+    - name: Controller organization
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: organizations
+        obj_name: "{{ aap_org }}"
+        obj_body: {name: "{{ aap_org }}"}
+        obj_update: false
+        obj_key: ctl_org
+
+    - name: Edge Manager credential type
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: credential_types
+        obj_name: Edge Manager
+        obj_body: "{{ controller_em_type }}"
+        obj_key: ctl_em_type
+
+    - name: Credentials
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: credentials
+        obj_name: "{{ item.name }}"
+        obj_body: "{{ item.body }}"
+        obj_secret: true
+        obj_key: "{{ item.key }}"
+      loop:
+        - key: ctl_em_cred
+          name: "{{ aap_prefix }} - Edge Manager"
+          body:
+            name: "{{ aap_prefix }} - Edge Manager"
+            organization: "{{ aap_ids.ctl_org }}"
+            credential_type: "{{ aap_ids.ctl_em_type }}"
+            inputs: {url: "https://{{ rhem_host }}", token: "{{ edge_tokens.em_automation }}", ca_pem: "{{ rhem_ca_pem }}"}
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Project
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: projects
+        obj_name: "{{ aap_prefix }} - depot"
+        obj_body:
+          name: "{{ aap_prefix }} - depot"
+          organization: "{{ aap_ids.ctl_org }}"
+          scm_type: git
+          scm_url: "{{ repo_git_url }}"
+          scm_branch: "{{ repo_git_branch }}"
+          scm_update_on_launch: true
+        obj_key: ctl_project
+
+    - name: Project synced
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ ctl }}projects/{{ aap_ids.ctl_project }}/
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: project
+      until: project.json.status in ['successful', 'failed', 'error']
+      retries: 30
+      delay: 10
+      failed_when: project.json.status != 'successful'
+
+    - name: Inventory
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: inventories
+        obj_name: "{{ aap_prefix }} - localhost"
+        obj_body: {name: "{{ aap_prefix }} - localhost", organization: "{{ aap_ids.ctl_org }}"}
+        obj_key: ctl_inventory
+
+    - name: Inventory host
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: hosts
+        obj_name: localhost
+        obj_query: "&inventory={{ aap_ids.ctl_inventory }}"
+        obj_body:
+          name: localhost
+          inventory: "{{ aap_ids.ctl_inventory }}"
+          variables: "ansible_connection: local"
+        obj_key: ctl_host
+
+    - name: Job templates
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: job_templates
+        obj_name: "{{ item.value.name }}"
+        obj_body:
+          name: "{{ item.value.name }}"
+          inventory: "{{ aap_ids.ctl_inventory }}"
+          project: "{{ aap_ids.ctl_project }}"
+          playbook: "{{ item.value.playbook }}"
+          extra_vars: "{{ fleet_vars | to_nice_yaml }}"
+          ask_variables_on_launch: true
+        obj_key: "jt_{{ item.key }}"
+      loop: "{{ job_templates | dict2items }}"
+      loop_control:
+        label: "{{ item.value.name }}"
+
+    # A job template takes one credential of each type, so on a rerun an Edge Manager credential
+    # that is not this run's is taken off first and this run's is attached only if missing.
+    - name: Credentials on each job template
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ ctl }}job_templates/{{ aap_ids['jt_' + item] }}/credentials/
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: jt_creds
+      loop: "{{ job_templates.keys() | list }}"
+
+    - name: Other Edge Manager credentials off each job template
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ ctl }}job_templates/{{ aap_ids['jt_' + item.0.item] }}/credentials/
+        method: POST
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+        body_format: json
+        body: {id: "{{ item.1.id }}", disassociate: true}
+        status_code: [204]
+      loop: "{{ jt_creds.results | subelements('json.results') }}"
+      loop_control:
+        label: "{{ item.0.item }}"
+      when:
+        - item.1.credential_type | int == aap_ids.ctl_em_type | int
+        - item.1.id | int != aap_ids.ctl_em_cred | int
+
+    - name: Edge Manager credential on each job template
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ ctl }}job_templates/{{ aap_ids['jt_' + item.item] }}/credentials/
+        method: POST
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+        body_format: json
+        body: {id: "{{ aap_ids.ctl_em_cred }}"}
+        status_code: [204]
+      loop: "{{ jt_creds.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: aap_ids.ctl_em_cred | int not in item.json.results | map(attribute='id') | map('int') | list
+
+    - name: Workflow
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: workflow_job_templates
+        obj_name: "{{ aap_prefix }} - Promote patch"
+        obj_body:
+          name: "{{ aap_prefix }} - Promote patch"
+          organization: "{{ aap_ids.ctl_org }}"
+          extra_vars: "{{ fleet_vars | combine({'new_tag': os_new}) | to_nice_yaml }}"
+          ask_variables_on_launch: true
+        obj_key: wf
+
+    - name: Workflow nodes
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ ctl }}"
+        obj_kind: workflow_job_template_nodes
+        obj_lookup: identifier
+        obj_name: "{{ item.id }}"
+        obj_query: "&workflow_job_template={{ aap_ids.wf }}"
+        obj_body: "{{ {'identifier': item.id, 'workflow_job_template': aap_ids.wf} | combine(item.extra) }}"
+        obj_update: false
+        obj_key: "node_{{ item.id }}"
+      loop:
+        - {id: approve, extra: {}}
+        - {id: canary, extra: {unified_job_template: "{{ aap_ids.jt_canary }}"}}
+        - {id: field, extra: {unified_job_template: "{{ aap_ids.jt_field }}"}}
+      loop_control:
+        label: "{{ item.id }}"
+
+    - name: Approval node state
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ ctl }}workflow_job_template_nodes/{{ aap_ids.node_approve }}/
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: approve_node
+
+    # AAP 2.7 lets anyone who can execute the workflow approve it ("Approval nodes"), so the
+    # operator could approve their own run; the demo has edge-approver do it, but AAP does not
+    # enforce two people.
+    - name: The approval node
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ ctl }}workflow_job_template_nodes/{{ aap_ids.node_approve }}/create_approval_template/
+        method: POST
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+        body_format: json
+        body: {name: Change approval, description: Approve the patch before the canary takes it, timeout: 0}
+        status_code: [200, 201]
+      when: approve_node.json.unified_job_template is none
+
+    - name: Approval, then canary, then field
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ ctl }}workflow_job_template_nodes/{{ aap_ids['node_' + item.0] }}/success_nodes/
+        method: POST
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+        body_format: json
+        body: {id: "{{ aap_ids['node_' + item.1] }}"}
+        status_code: [204]
+      loop: [[approve, canary], [canary, field]]
+
+    - name: Who may launch, approve, and run the hold
+      ansible.builtin.include_tasks: ../tasks/aap-assign.yml
+      vars:
+        assign_api: "{{ ctl }}"
+        assign_role: "{{ item.role }}"
+        assign_user_ansible_id: "{{ aap_ansible_ids['user_' + item.user] }}"
+        assign_object_id: "{{ aap_ids[item.object] }}"
+      loop:
+        - {user: operator, role: WorkflowJobTemplate Execute, object: wf}
+        - {user: approver, role: WorkflowJobTemplate Approve, object: wf}
+        - {user: automation, role: JobTemplate Execute, object: jt_hold}
+        # The operator sees the Hold fleet job that automation launched, and may hold the fleet by hand.
+        - {user: operator, role: JobTemplate Execute, object: jt_hold}
+
+    # Event-Driven Ansible.
+    - name: EDA organization
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: organizations
+        obj_name: "{{ aap_org }}"
+        obj_body: {name: "{{ aap_org }}"}
+        obj_update: false
+        obj_key: eda_org
+
+    - name: EDA credential types that ship with AAP
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: credential-types
+        obj_name: "{{ item.name }}"
+        obj_body: {}
+        obj_update: false
+        obj_key: "{{ item.key }}"
+      loop:
+        - {key: eda_aap_type, name: Red Hat Ansible Automation Platform}
+
+    - name: EDA Edge Manager credential type
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: credential-types
+        obj_name: Edge Manager
+        obj_body: "{{ eda_em_type }}"
+        obj_key: eda_em_type
+
+    - name: EDA credentials
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: eda-credentials
+        obj_name: "{{ item.name }}"
+        obj_body: "{{ {'name': item.name, 'organization_id': aap_ids.eda_org} | combine(item.body) }}"
+        obj_secret: true
+        obj_key: "{{ item.key }}"
+      loop:
+        - key: eda_em_cred
+          name: "{{ aap_prefix }} - Edge Manager (watch)"
+          body: {credential_type_id: "{{ aap_ids.eda_em_type }}", inputs: {token: "{{ edge_tokens.em_watch }}"}}
+        - key: eda_aap_cred
+          name: "{{ aap_prefix }} - AAP (automation)"
+          # The rulebook's job launch goes back to this same host's gateway, whose installer CA the
+          # decision environment does not carry.
+          body:
+            credential_type_id: "{{ aap_ids.eda_aap_type }}"
+            inputs: {host: "https://{{ aap_host }}/api/controller/", oauth_token: "{{ edge_tokens.em_automation }}", verify_ssl: false}
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: EDA project
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: projects
+        obj_name: "{{ aap_prefix }} - depot"
+        obj_body:
+          name: "{{ aap_prefix }} - depot"
+          organization_id: "{{ aap_ids.eda_org }}"
+          url: "{{ repo_git_url }}"
+          scm_branch: "{{ repo_git_branch }}"
+        obj_update: false
+        obj_key: eda_project
+
+    - name: EDA project imported
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}projects/{{ aap_ids.eda_project }}/
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: eda_project
+      until: eda_project.json.import_state in ['completed', 'failed']
+      retries: 30
+      delay: 10
+      failed_when: eda_project.json.import_state != 'completed'
+
+    # EDA reads the repo only when the project syncs, so a run after a push must sync it again.
+    - name: Sync the EDA project
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}projects/{{ aap_ids.eda_project }}/sync/
+        method: POST
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+        status_code: [200, 202]
+
+    - name: EDA project synced
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}projects/{{ aap_ids.eda_project }}/
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: eda_synced
+      until: >-
+        eda_synced.json.import_state in ['completed', 'failed']
+        and eda_synced.json.last_synced_at != eda_project.json.last_synced_at
+      retries: 30
+      delay: 10
+      failed_when: eda_synced.json.import_state != 'completed'
+
+    - name: Decision environment
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: decision-environments
+        obj_name: "{{ aap_prefix }} - Edge Manager events"
+        obj_body:
+          name: "{{ aap_prefix }} - Edge Manager events"
+          organization_id: "{{ aap_ids.eda_org }}"
+          image_url: "{{ de_repo }}:1"
+        obj_key: eda_de
+
+    - name: Rulebook
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: rulebooks
+        obj_name: canary-watch.yml
+        obj_query: "&project_id={{ aap_ids.eda_project }}"
+        obj_body: {}
+        obj_update: false
+        obj_key: eda_rulebook
+
+    # An activation keeps the copy of the rulebook it was created with, and the git commit it came
+    # from. One made from an older commit, or with other variables, is deleted and made again.
+    - name: Find the rulebook activation
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}activations/?name={{ (aap_prefix + ' - Canary watch') | urlencode }}
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: old_activation
+
+    - name: The rulebook activation's commit and variables
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}activations/{{ old_activation.json.results[0].id }}/
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: old_detail
+      when: old_activation.json.count > 0
+      no_log: true
+
+    - name: Delete a stale rulebook activation
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}activations/{{ old_activation.json.results[0].id }}/
+        method: DELETE
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+        status_code: [202, 204]
+      register: stale_deleted
+      when: >-
+        old_activation.json.count > 0
+        and (old_detail.json.git_hash != eda_synced.json.git_hash
+             or old_detail.json.extra_var | from_yaml != activation_vars)
+
+    - name: Stale rulebook activation gone
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}activations/?name={{ (aap_prefix + ' - Canary watch') | urlencode }}
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: gone
+      until: gone.json.count == 0
+      retries: 30
+      delay: 5
+      when: stale_deleted is not skipped
+      changed_when: false
+
+    - name: Rulebook activation
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        obj_api: "{{ eda }}"
+        obj_kind: activations
+        obj_name: "{{ aap_prefix }} - Canary watch"
+        obj_body:
+          name: "{{ aap_prefix }} - Canary watch"
+          organization_id: "{{ aap_ids.eda_org }}"
+          rulebook_id: "{{ aap_ids.eda_rulebook }}"
+          decision_environment_id: "{{ aap_ids.eda_de }}"
+          eda_credentials: ["{{ aap_ids.eda_em_cred }}", "{{ aap_ids.eda_aap_cred }}"]
+          extra_var: >-
+            {{ activation_vars | to_nice_yaml }}
+          restart_policy: on-failure
+          is_enabled: true
+        obj_update: false
+        obj_key: eda_activation
+
+    - name: Activation running
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}{{ eda }}activations/{{ aap_ids.eda_activation }}/
+        headers: "{{ aap_headers }}"
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: activation
+      until: activation.json.status in ['running', 'failed', 'error']
+      retries: 30
+      delay: 10
+      failed_when: activation.json.status != 'running'
+
+    # The operator watches Canary watch and its Rule Audit; EDA shows neither to an organization member.
+    - name: The operator sees Canary watch
+      ansible.builtin.include_tasks: ../tasks/aap-assign.yml
+      vars:
+        assign_api: "{{ eda }}"
+        assign_role: Activation Use
+        assign_user_ansible_id: "{{ aap_ansible_ids['user_operator'] }}"
+        assign_object_id: "{{ aap_ids.eda_activation }}"

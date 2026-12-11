@@ -1,0 +1,24 @@
+# Binds maven-cache during the sync. A storage class with WaitForFirstConsumer binding (gp3-csi on the AI lab)
+# keeps the claim Pending until a pod uses it, Argo CD reports Pending as Progressing, and the PostSync
+# webhook job would then never run. This pod is that first consumer; on a class that binds at once it is a no-op.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: maven-cache-bind
+  namespace: {{ .Values.namespace }}
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: bind
+          image: registry.access.redhat.com/ubi9-minimal:latest
+          command: ["true"]
+          volumeMounts:
+            - name: maven-cache
+              mountPath: /cache
+      volumes:
+        - name: maven-cache
+          persistentVolumeClaim:
+            claimName: maven-cache

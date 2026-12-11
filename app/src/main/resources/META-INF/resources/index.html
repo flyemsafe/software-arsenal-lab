@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Aircraft Status Board</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+  <!-- Application Frame -->
+  <div class="app-shell-outer">
+    <div class="class-banner">UNCLASSIFIED // SAMPLE DATA. Fictional unit, aircraft, parts and document numbers.</div>
+
+    <header class="masthead">
+      <div class="masthead-left">
+        <button type="button" class="brand-btn" id="brand-home-btn" data-step="brand-home">Aircraft Status Board</button>
+        <span class="masthead-unit-tag">D Co (AMC), 9-99 AVN (NOTIONAL)</span>
+        <span class="masthead-clock" id="masthead-clock"></span>
+      </div>
+      <div class="masthead-right">
+        <div class="masthead-field">
+          <label for="masthead-company-select">Company</label>
+          <select id="masthead-company-select" class="masthead-select">
+            <option value="ALL">All companies</option>
+            <option value="A Co, 9-99 AVN (NOTIONAL)">A Co, 9-99 AVN (NOTIONAL)</option>
+            <option value="B Co, 9-99 AVN (NOTIONAL)">B Co, 9-99 AVN (NOTIONAL)</option>
+          </select>
+        </div>
+        <button type="button" class="masthead-link" id="open-report-btn" data-step="open-report">Report a problem</button>
+        <button type="button" class="masthead-link" id="open-about-btn" data-step="open-about">About</button>
+        <span class="user-role">Production control (sample user)</span>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <nav class="left-nav" aria-label="Primary navigation">
+        <ul class="nav-list" id="primary-nav-list"></ul>
+      </nav>
+
+      <main class="main-pane" id="main-pane" tabindex="-1"><p class="muted">Loading the fleet board...</p></main>
+    </div>
+
+    <footer class="app-footer" id="app-footer" data-link="down">
+      <span class="footer-status" id="footer-status-text" data-step="footer-version"></span>
+      <button type="button" class="link-btn" id="footer-about-btn">About</button>
+    </footer>
+  </div>
+
+  <!-- Report a problem or request a change dialog -->
+  <div class="modal-backdrop" id="report-modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="report-modal-title" data-step="report-dialog">
+      <div class="modal-header">
+        <h2 class="modal-title" id="report-modal-title">Report a problem or request a change</h2>
+        <button type="button" class="close-btn" id="report-close-btn" aria-label="Close dialog">x</button>
+      </div>
+      <form id="report-form">
+        <div class="modal-body" id="report-form-fields">
+          <div class="form-field">
+            <label for="report-trying-input">What you were trying to do</label>
+            <textarea id="report-trying-input" name="trying" rows="2"></textarea>
+          </div>
+          <div class="form-field">
+            <label for="report-happened-input">What happened</label>
+            <textarea id="report-happened-input" name="happened" rows="3" required></textarea>
+          </div>
+          <div class="form-field">
+            <label for="report-screen-input">Screen</label>
+            <input type="text" id="report-screen-input" name="screen">
+          </div>
+          <div class="form-field">
+            <label for="report-section-select">Section</label>
+            <select id="report-section-select" name="section">
+              <option value="Production control">Production control</option>
+              <option value="Tech supply">Tech supply</option>
+              <option value="Airframe">Airframe</option>
+              <option value="Avionics">Avionics</option>
+              <option value="Electrical">Electrical</option>
+              <option value="Hydraulics">Hydraulics</option>
+              <option value="Phase team">Phase team</option>
+              <option value="Powerplant">Powerplant</option>
+            </select>
+          </div>
+        </div>
+        <div class="modal-body" id="report-confirm-box" hidden>
+          <div id="report-confirm-banner" class="ticket-confirm-offline" role="status" data-step="report-submitted"></div>
+          <div id="report-submitted-summary" class="ops-box" style="padding:10px 12px;font-size:13px;"></div>
+        </div>
+        <div class="modal-footer" id="report-footer-form">
+          <button type="button" class="btn btn-secondary" id="report-cancel-btn">Cancel</button>
+          <button type="submit" class="btn btn-primary" data-step="report-submit-btn">Submit</button>
+        </div>
+        <div class="modal-footer" id="report-footer-done" hidden>
+          <button type="button" class="btn btn-secondary" id="report-another-btn">Submit another</button>
+          <button type="button" class="btn btn-primary" id="report-done-close-btn" data-step="report-close-done">Close</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- About dialog -->
+  <div class="modal-backdrop" id="about-modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="about-modal-title">
+      <div class="modal-header">
+        <h2 class="modal-title" id="about-modal-title">About Aircraft Status Board</h2>
+        <button type="button" class="close-btn" id="about-close-btn" aria-label="Close dialog">x</button>
+      </div>
+      <div class="modal-body" style="padding:0;">
+        <dl class="kv-list">
+          <dt>Application</dt>
+          <dd>Aircraft Status Board</dd>
+          <dt>Version</dt>
+          <dd class="mono" id="about-version-val"></dd>
+          <dt>Build date</dt>
+          <dd class="mono" id="about-build-val"></dd>
+          <dt>Server installation</dt>
+          <dd class="mono" id="about-install-val"></dd>
+          <dt>Owner</dt>
+          <dd>Aircraft Status Board product team (notional)</dd>
+          <dt>Unit server</dt>
+          <dd>D Co (AMC), 9-99 AVN (NOTIONAL)</dd>
+        </dl>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" id="about-ok-btn">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="js/app.js"></script>
+</body>
+</html>

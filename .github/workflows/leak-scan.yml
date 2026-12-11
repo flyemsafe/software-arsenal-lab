@@ -1,0 +1,35 @@
+name: Leak scan
+
+# Fails when a tracked file outside lab/, or a pushed commit message, holds a
+# deny-list term (lab names, words, people's names), a token, key or password,
+# or a script.google.com, Drive or Docs link, and when a tracked text file holds
+# an em dash. The deny list comes from the repository secret LEAK_SCAN_TERMS,
+# one term per line. See tools/README.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test the scanner (dummy values only)
+        run: python3 -I tools/test-leak-scan.py
+
+      - name: Scan tracked files and commit messages
+        env:
+          LEAK_SCAN_TERMS: ${{ secrets.LEAK_SCAN_TERMS }}
+          RANGE_START: ${{ github.event.pull_request.base.sha || github.event.before }}
+          RANGE_END: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 -I tools/leak-scan.py --tree --require-terms --commits "$RANGE_START..$RANGE_END"

@@ -1,0 +1,17 @@
+# Build the whole edge lab in order. Each playbook can also run on its own.
+- name: Cluster
+  import_playbook: 00-cluster.yml
+- name: Subscriptions
+  import_playbook: 10-subscribe.yml
+- name: AAP
+  import_playbook: 20-aap.yml
+- name: Edge Manager
+  import_playbook: 30-rhem.yml
+- name: Images
+  import_playbook: 40-images.yml
+- name: Kits
+  import_playbook: 50-kits.yml
+- name: Fleets
+  import_playbook: 60-fleets.yml
+- name: EDA and the promotion workflow
+  import_playbook: 70-eda.yml

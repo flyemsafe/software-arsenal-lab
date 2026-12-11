@@ -1,0 +1,9 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: fleet-readiness-push-binding
+  namespace: {{ .Values.namespace }}
+spec:
+  params:
+    - name: git-revision
+      value: $(body.after)

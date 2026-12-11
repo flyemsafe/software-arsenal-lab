@@ -1,0 +1,80 @@
+# Registers (or updates) the GitLab webhook on <group>/fleet-readiness that sends push and tag
+# events to this namespace's EventListener. From the app's original build chart: it waits
+# for the listener route, reads the GitLab token from gitlab-basic-auth and the webhook secret
+# from gitlab-webhook-secret, and never prints either.
+# The hook only exists once this chart has synced, so nothing pushed before that starts a build.
+# A PostSync hook, re-created on each sync, so a change to the group or project re-registers the
+# webhook instead of failing on the Job's immutable template.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: fleet-readiness-webhook
+  namespace: {{ .Values.namespace }}
+  annotations:
+    argocd.argoproj.io/hook: PostSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 100
+  template:
+    spec:
+      serviceAccountName: fleet-readiness-build
+      restartPolicy: Never
+      containers:
+        - name: webhook-setup
+          image: quay.io/agnosticd/ee-multicloud:latest
+          env:
+            - name: GITLAB_HOST
+              value: "{{ .Values.gitlab.host }}"
+            - name: SOURCE_PROJECT
+              value: "{{ .Values.gitlab.group }}%2F{{ .Values.gitlab.sourceRepo }}"
+            - name: NAMESPACE
+              value: "{{ .Values.namespace }}"
+            - name: GIT_CREDENTIALS
+              valueFrom:
+                secretKeyRef:
+                  name: gitlab-basic-auth
+                  key: .git-credentials
+            - name: WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: gitlab-webhook-secret
+                  key: token
+          command:
+            - /bin/bash
+            - -c
+            - |
+              set -euo pipefail
+
+              GITLAB_TOKEN=$(python3 -c "
+              import os, re
+              m = re.search(r'://[^:]+:([^@]+)@', os.environ.get('GIT_CREDENTIALS', ''))
+              print(m.group(1) if m else '')
+              ")
+              [ -n "${GITLAB_TOKEN}" ] || { echo "ERROR: no token in gitlab-basic-auth"; exit 1; }
+
+              echo "Waiting for the EventListener route..."
+              ROUTE_HOST=""
+              for i in $(seq 1 60); do
+                ROUTE_HOST=$(oc get route fleet-readiness-listener -n "${NAMESPACE}" -o jsonpath='{.spec.host}' 2>/dev/null || true)
+                [ -n "${ROUTE_HOST}" ] && break
+                echo "Route not there yet, attempt ${i}"
+                sleep 10
+              done
+              [ -n "${ROUTE_HOST}" ] || { echo "ERROR: EventListener route not found"; exit 1; }
+              EL_URL="https://${ROUTE_HOST}"
+              echo "EventListener URL: ${EL_URL}"
+
+              API="https://${GITLAB_HOST}/api/v4/projects/${SOURCE_PROJECT}/hooks"
+              EXISTING=$(curl -sk --fail --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" "${API}" |
+                python3 -c "import sys, json; print(next((str(h['id']) for h in json.load(sys.stdin) if h.get('url') == sys.argv[1]), ''))" "${EL_URL}")
+              BODY=$(python3 -c "import json, os, sys; print(json.dumps({'url': sys.argv[1], 'token': os.environ['WEBHOOK_SECRET'], 'push_events': True, 'tag_push_events': True, 'enable_ssl_verification': False}))" "${EL_URL}")
+
+              if [ -n "${EXISTING}" ]; then
+                curl -sk --fail -o /dev/null --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" --header "Content-Type: application/json" \
+                  --request PUT --data "${BODY}" "${API}/${EXISTING}"
+                echo "Updated webhook ${EXISTING} -> ${EL_URL}"
+              else
+                curl -sk --fail -o /dev/null --header "PRIVATE-TOKEN: ${GITLAB_TOKEN}" --header "Content-Type: application/json" \
+                  --request POST --data "${BODY}" "${API}"
+                echo "Created webhook -> ${EL_URL}"
+              fi

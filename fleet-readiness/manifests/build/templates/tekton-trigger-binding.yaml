@@ -1,0 +1,13 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerBinding
+metadata:
+  name: fleet-readiness-tag-binding
+  namespace: {{ .Values.namespace }}
+spec:
+  params:
+    - name: git-tag
+      value: $(extensions.tag_name)
+    - name: git-revision
+      value: $(body.checkout_sha)
+    - name: tagger-email
+      value: $(body.user_email)

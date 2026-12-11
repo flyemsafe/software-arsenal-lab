@@ -1,0 +1,264 @@
+# Red Hat Edge Manager 1.4 from the RPMs on the Edge Manager VM, with the HTTPS gateway on the
+# Route's name and AAP as the login provider. AAP users and roles then decide who can see or change
+# fleets, and AAP tokens work against the Edge Manager API (RHEM 1.4, "Integrating with AAP").
+- name: AAP token that lets Edge Manager register its OAuth application
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  tasks:
+    - name: Admin token
+      ansible.builtin.include_tasks: ../tasks/aap-token.yml
+      vars:
+        token_key: aap_admin
+        token_user: admin
+        token_password: "{{ aap_admin_password }}"
+        token_scope: write
+
+    # Edge Manager mirrors AAP's organizations, so the one the lab works in must exist before
+    # Edge Manager picks it below.
+    - name: The lab's organization in AAP
+      ansible.builtin.include_tasks: ../tasks/aap-object.yml
+      vars:
+        aap_headers:
+          Authorization: Bearer {{ edge_tokens.aap_admin }}
+        obj_api: /api/gateway/v1/
+        obj_kind: organizations
+        obj_name: "{{ aap_org }}"
+        obj_body: {name: "{{ aap_org }}"}
+        obj_update: false
+        obj_key: org
+
+- name: Edge Manager
+  hosts: rhem
+  become: true
+  vars_files:
+    - "{{ edge_facts_file }}"
+  vars:
+    # The services whose 1.4.1 config templates set caCert for AAP when TLS checks are on.
+    rhem_aap_ca_services: [flightctl-api, flightctl-alertmanager-proxy, flightctl-imagebuilder-api, flightctl-remote-access]
+  tasks:
+    - name: Packages
+      ansible.builtin.dnf:
+        name: [flightctl-services, flightctl-cli]
+        state: present
+
+    - name: Directory for the AAP CA (the RPM does not create pki/auth)
+      ansible.builtin.file:
+        path: /etc/flightctl/pki/auth
+        state: directory
+        mode: "0755"
+
+    - name: Trust the AAP gateway's CA
+      ansible.builtin.copy:
+        src: "{{ edge_state_dir }}/aap-ca.pem"
+        dest: /etc/flightctl/pki/auth/ca.crt
+        mode: "0644"
+
+    - name: Shipped service configuration
+      ansible.builtin.slurp:
+        src: /etc/flightctl/service-config.yaml
+      register: shipped
+
+    - name: Parse it
+      ansible.builtin.set_fact:
+        service_config: "{{ shipped.content | b64decode | from_yaml }}"
+
+    - name: The shipped file carries the global.auth section this playbook fills
+      ansible.builtin.assert:
+        that: "'auth' in service_config.global"
+        fail_msg: The service configuration layout differs from RHEM 1.4; read it and adjust this playbook.
+
+    - name: Base domain, built-in certificates, AAP login
+      ansible.builtin.copy:
+        dest: /etc/flightctl/service-config.yaml
+        mode: "0600"
+        content: "{{ service_config | combine(overlay, recursive=true) | to_nice_yaml(indent=2) }}"
+        backup: true
+      vars:
+        overlay:
+          global:
+            baseDomain: "{{ rhem_host }}"
+            generateCertificates: builtin
+            auth:
+              type: aap
+              # The shipped default skips TLS checks to AAP; the CA above makes them pass.
+              insecureSkipTlsVerify: false
+              aap:
+                enabled: true
+                apiUrl: https://{{ aap_host }}
+                authorizationUrl: https://{{ aap_host }}/o/authorize/
+                tokenUrl: https://{{ aap_host }}/o/token/
+                displayName: Ansible Automation Platform
+                token: "{{ hostvars['localhost']['edge_tokens']['aap_admin'] }}"
+      no_log: true
+      register: config_written
+
+    # With insecureSkipTlsVerify false, the 1.4.1 templates set auth.caCert to the path
+    # /root/.flightctl/certs/auth/ca.crt, but the services read caCert as PEM text
+    # (internal/auth/auth.go getTlsConfig) and the quadlets never mount that path. Every token
+    # check against AAP then fails TLS. A drop-in per service mounts the CA and adds its directory
+    # to Go's system trust through SSL_CERT_DIR; the default CA bundle file still loads.
+    - name: Directories for the quadlet drop-ins
+      ansible.builtin.file:
+        path: /etc/containers/systemd/{{ item }}.container.d
+        state: directory
+        mode: "0755"
+      loop: "{{ rhem_aap_ca_services }}"
+
+    - name: The services trust the AAP CA
+      ansible.builtin.copy:
+        dest: /etc/containers/systemd/{{ item }}.container.d/10-aap-ca.conf
+        mode: "0644"
+        content: |
+          [Container]
+          Volume=/etc/flightctl/pki/auth/ca.crt:/root/.flightctl/certs/auth/ca.crt:ro,z
+          Environment=SSL_CERT_DIR=/root/.flightctl/certs/auth
+      loop: "{{ rhem_aap_ca_services }}"
+      register: ca_mounts
+
+    - name: Start Edge Manager
+      ansible.builtin.systemd_service:
+        name: flightctl.target
+        enabled: true
+        daemon_reload: true
+        state: "{{ 'restarted' if config_written is changed or ca_mounts is changed else 'started' }}"
+
+    - name: OAuth application registered in AAP
+      ansible.builtin.stat:
+        path: /etc/flightctl/pki/aap-client-id
+      register: client_id
+      until: client_id.stat.exists
+      retries: 30
+      delay: 10
+
+    - name: Its client ID
+      ansible.builtin.slurp:
+        src: /etc/flightctl/pki/aap-client-id
+      register: aap_client_id
+
+    - name: Services running
+      ansible.builtin.command: systemctl is-active flightctl-api.service
+      register: api_active
+      until: api_active.stdout == 'active'
+      retries: 30
+      delay: 10
+      changed_when: false
+
+    - name: Built-in CA
+      ansible.builtin.slurp:
+        src: "{{ rhem_ca_path }}"
+      register: rhem_ca
+
+    - name: Keep the CA in the state directory
+      ansible.builtin.copy:
+        dest: "{{ edge_state_dir }}/rhem-ca.pem"
+        mode: "0644"
+        content: "{{ rhem_ca.content | b64decode }}{{ ingress_root_pem }}"
+      become: false
+      delegate_to: localhost
+
+    - name: Route serves the cluster's trusted certificate, reencrypting to Edge Manager
+      ansible.builtin.command:
+        argv: [oc, patch, route, rhem, -n, "{{ edge_namespace }}", --type, merge, -p,
+               "{{ {'spec': {'tls': {'termination': 'reencrypt', 'insecureEdgeTerminationPolicy': 'Redirect',
+                   'destinationCACertificate': (rhem_ca.content | b64decode) ~ ingress_root_pem}}} | to_json }}"]
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      become: false
+      register: rhem_route
+      changed_when: "'no change' not in rhem_route.stdout"
+      delegate_to: localhost
+
+    - name: CLI logged in as the AAP admin (the later playbooks drive Edge Manager with it)
+      ansible.builtin.command: flightctl login https://{{ rhem_host }} --certificate-authority {{ rhem_ca_path }}
+      environment:
+        # From the environment, not the command line, so the token stays out of the process list.
+        FLIGHTCTL_TOKEN: "{{ hostvars['localhost']['edge_tokens']['aap_admin'] }}"
+      become: false
+      changed_when: false
+      no_log: true
+
+    # The AAP admin is a superuser, so Edge Manager shows it its own built-in organization as well
+    # as the one mirrored from AAP, and refuses resource calls that do not name one.
+    - name: Edge Manager organizations, once it has mirrored the lab's
+      ansible.builtin.command: flightctl get organizations -o json
+      become: false
+      register: rhem_orgs
+      changed_when: false
+      until: >-
+        (rhem_orgs.stdout | from_json)['items'] | selectattr('spec.externalId', 'equalto', aap_org)
+        | list | length == 1
+      retries: 20
+      delay: 15
+
+    - name: The organization mirrored from AAP
+      ansible.builtin.set_fact:
+        rhem_org_id: "{{ (rhem_orgs.stdout | from_json)['items'] | selectattr('spec.externalId', 'equalto', aap_org) | map(attribute='metadata.name') | first }}"
+
+    - name: The CLI works in that organization
+      ansible.builtin.command: flightctl config set-organization {{ rhem_org_id }}
+      become: false
+      register: set_org
+      changed_when: "'unchanged' not in set_org.stdout"
+
+# Job templates and the EDA rulebook on the AAP VM call Edge Manager with its own CA pinned, and the Route
+# now serves the cluster certificate, so they go to Edge Manager's Service directly, as the kits do.
+- name: AAP reaches Edge Manager's Service directly
+  hosts: aap
+  become: true
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  tasks:
+    - name: Edge Manager's name resolves to its Service on the AAP VM
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ rhem_host | regex_escape }}$'
+        line: "{{ rhem_cluster_ip }} {{ rhem_host }}"
+
+- name: Edge Manager API answers an AAP token over the Route
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  vars:
+    ui_callback: https://{{ rhem_host }}/callback
+  tasks:
+    # flightctl-api-init registers https://<host>:443/callback, but the UI sends the callback
+    # without the port and AAP compares redirect URIs as exact strings.
+    - name: Edge Manager's OAuth application in AAP
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}/api/gateway/v1/applications/?client_id={{ hostvars['rhem']['aap_client_id']['content'] | b64decode | trim }}
+        headers:
+          Authorization: Bearer {{ edge_tokens.aap_admin }}
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+      register: rhem_app
+      failed_when: rhem_app.status != 200 or rhem_app.json.count != 1
+      no_log: true
+
+    - name: The UI's callback is an allowed redirect
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}/api/gateway/v1/applications/{{ app.id }}/
+        method: PATCH
+        headers:
+          Authorization: Bearer {{ edge_tokens.aap_admin }}
+        ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+        body_format: json
+        body:
+          redirect_uris: "{{ (app.redirect_uris.split() + [ui_callback]) | join(' ') }}"
+      vars:
+        app: "{{ rhem_app.json.results[0] }}"
+      when: ui_callback not in app.redirect_uris.split()
+      changed_when: true
+      no_log: true
+
+    - name: List fleets as the AAP admin
+      ansible.builtin.uri:
+        url: https://{{ rhem_host }}/api/v1/fleets?org_id={{ hostvars['rhem']['rhem_org_id'] }}
+        headers:
+          Authorization: Bearer {{ edge_tokens.aap_admin }}
+        ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+      no_log: true

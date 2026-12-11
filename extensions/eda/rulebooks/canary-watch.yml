@@ -1,0 +1,34 @@
+# Lives at the repo root because Event-Driven Ansible reads rulebooks only from
+# extensions/eda/rulebooks/ or rulebooks/ at the top of a project. The rest is in edge/.
+# When a canary device fails its update and rolls back, hold the field fleet. Activation extra
+# vars: em_url, em_ca_pem, canary_fleet, field_fleet, job_organization (the controller organization
+# that holds the Hold fleet job template); em_token comes from the Edge Manager credential (a
+# flightctl-viewer user's token).
+- name: Canary watch
+  hosts: all
+  sources:
+    - depot.edge.em_events:
+        url: "{{ em_url }}"
+        token: "{{ em_token }}"
+        ca_pem: "{{ em_ca_pem }}"
+        fleet: "{{ canary_fleet }}"
+  rules:
+    # RollingBack is greenboot sending the canary back to its last good image; Error also covers
+    # an update the canary failed to pull. The name is what Rule Audit shows in the demo.
+    - name: Canary rolled back an update - hold the fleet
+      condition: event.updating_reason == "RollingBack" or event.updating_reason == "Error"
+      throttle:
+        once_within: 10 minutes
+        group_by_attributes:
+          - event.device
+      action:
+        run_job_template:
+          name: Edge - Hold fleet
+          organization: "{{ job_organization }}"
+          job_args:
+            extra_vars:
+              device: "{{ event.alias }}"
+              rejected_image: "{{ event.spec_image }}"
+              running_image: "{{ event.os_image }}"
+              canary_fleet: "{{ canary_fleet }}"
+              field_fleet: "{{ field_fleet }}"

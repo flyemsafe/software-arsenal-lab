@@ -1,0 +1,4 @@
+# bootc-image-builder settings for the kit VM disk. Users and enrollment come from cloud-init.
+[[customizations.filesystem]]
+mountpoint = "/"
+minsize = "20 GiB"

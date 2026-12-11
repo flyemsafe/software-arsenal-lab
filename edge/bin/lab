@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# One command per runbook step for the edge lab, so running it never needs a person or an AI to
+# decide anything. Every step is a playbook in ../playbooks, started detached with its output in a
+# log under the state directory, one run at a time. `status` shows the run, `wait` blocks on it.
+#
+#   KUBECONFIG=~/.kube/<lab kubeconfig> edge/bin/lab up
+#   edge/bin/lab wait
+set -euo pipefail
+
+state="${EDGE_STATE_DIR:-$HOME/.config/edge-lab}"
+edge_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+pidfile="$state/run.pid"
+
+die() {
+  echo "lab: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: lab <command> [ansible-playbook args]
+
+  up              build the lab (site.yml)
+  verify          read-only checks, fails on any mismatch (95-verify.yml)
+  airgap          carry the OS image and its signature across (80-airgap.yml)
+  rehearse        run both demo beats through AAP and time them (86-rehearse.yml)
+  link down|up    cut or restore the link_site link (81-link.yml)
+  reset           back to the opening state (85-reset.yml)
+  run <playbook>  any playbook in edge/playbooks, with or without .yml
+  status          is a run going, and the tail of its log
+  wait            block until the run ends, print its PLAY RECAP, fail if any host failed
+
+KUBECONFIG must be set. EDGE_STATE_DIR defaults to ~/.config/edge-lab.
+EOF
+  exit 2
+}
+
+# True while the process in the pidfile is still an ansible-playbook.
+running() {
+  [[ -f "$pidfile" ]] || return 1
+  local pid
+  pid="$(<"$pidfile")"
+  [[ -r "/proc/$pid/cmdline" ]] && tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q ansible-playbook
+}
+
+latest_log() {
+  local logs=("$state"/run-*.log)
+  [[ -e "${logs[0]}" ]] || die "no run has been started from $state"
+  echo "${logs[-1]}"
+}
+
+start() {
+  local book="$1"
+  shift
+  book="${book%.yml}.yml"
+  [[ -n "${KUBECONFIG:-}" ]] || die "KUBECONFIG is not set; point it at the lab's kubeconfig file"
+  [[ -f "$edge_dir/playbooks/$book" ]] || die "no playbook $book in $edge_dir/playbooks"
+  local f
+  for f in secrets.yml generated.yml; do
+    [[ -f "$state/$f" ]] || die "$state/$f is missing"
+  done
+  if running; then
+    die "a run is already going (pid $(<"$pidfile")); see 'lab status', wait with 'lab wait'"
+  fi
+  mkdir -p "$state"
+  local log
+  log="$state/run-$(date -u +%Y%m%dT%H%M%SZ).log"
+  cd "$edge_dir"
+  setsid nohup ansible-playbook "playbooks/$book" \
+    -e "@$state/secrets.yml" -e "@$state/generated.yml" "$@" >"$log" 2>&1 </dev/null &
+  echo $! >"$pidfile"
+  echo "started $book as pid $!, log $log"
+}
+
+status() {
+  if running; then
+    echo "running: pid $(<"$pidfile")"
+  else
+    echo "no run is going"
+  fi
+  local log
+  log="$(latest_log)"
+  echo "log: $log"
+  tail -n 15 "$log"
+}
+
+wait_for_run() {
+  while running; do
+    sleep 5
+  done
+  local log
+  log="$(latest_log)"
+  local recap
+  recap="$(sed -n '/^PLAY RECAP/,$p' "$log" | grep -E ' : ok=' || true)"
+  [[ -n "$recap" ]] || die "the run in $log ended without a PLAY RECAP"
+  echo "$recap"
+  if grep -qE '(failed|unreachable)=[1-9]' <<<"$recap"; then
+    die "a host failed in $log"
+  fi
+}
+
+[[ $# -gt 0 ]] || usage
+cmd="$1"
+shift
+case "$cmd" in
+  up) start site "$@" ;;
+  verify) start 95-verify "$@" ;;
+  airgap) start 80-airgap "$@" ;;
+  rehearse) start 86-rehearse "$@" ;;
+  reset) start 85-reset "$@" ;;
+  link)
+    [[ "${1:-}" == down || "${1:-}" == up ]] || usage
+    direction="$1"
+    shift
+    start 81-link -e "link=$direction" "$@"
+    ;;
+  run)
+    [[ $# -gt 0 ]] || usage
+    book="$1"
+    shift
+    start "$book" "$@"
+    ;;
+  status) status ;;
+  wait) wait_for_run ;;
+  *) usage ;;
+esac

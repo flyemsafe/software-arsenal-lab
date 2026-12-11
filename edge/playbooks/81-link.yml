@@ -1,0 +1,39 @@
+# Cut or restore Site B's link (link_site): a NetworkPolicy that denies all traffic to and from the
+# kit VMs at that site, picked by VM name from the inventory. Edge Manager shows the kit offline; when the link returns, the kit takes the
+# rollout it missed. Run with -e link=down or -e link=up.
+- name: Forward site link
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  vars:
+    policy:
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: link-down-{{ link_site }}
+        namespace: "{{ edge_namespace }}"
+      spec:
+        podSelector:
+          matchExpressions:
+            - key: edge-lab/vm
+              operator: In
+              values: "{{ groups['kits'] | map('extract', hostvars) | selectattr('site', 'eq', link_site) | map(attribute='inventory_hostname') | list }}"
+        policyTypes: [Ingress, Egress]
+  tasks:
+    - name: link is down or up
+      ansible.builtin.assert:
+        that: link | default('') in ['down', 'up']
+        fail_msg: Run with -e link=down or -e link=up.
+
+    - name: Link down
+      ansible.builtin.command: oc apply -f -
+      args:
+        stdin: "{{ policy | to_json }}"
+      when: link == 'down'
+
+    - name: Link up
+      ansible.builtin.command: >-
+        oc delete networkpolicy link-down-{{ link_site }} -n {{ edge_namespace }} --ignore-not-found
+      when: link == 'up'

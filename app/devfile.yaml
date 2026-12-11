@@ -1,0 +1,113 @@
+schemaVersion: 2.3.0
+metadata:
+  name: fleet-readiness
+# Same workspace as the lab's own per-user Parasol app (<user>/parasol-insurance/devfile.yaml):
+# its tooling image, the Maven cache volume, the quarkus-dev endpoint on 8080, oc and kubectl in
+# /projects/.bin, a podman socket for Dev Services, and vscode.code-workspace, which recommends
+# the extensions and points the lab's coding assistant (Zoo Code) at its settings file.
+# The app targets Java 17, as the lab's Parasol app does, because this devfile uses the lab's
+# parasol-insurance workspace image, which is built for that app. Not checked from outside the
+# cluster: that the image builds this app too. If it does not, use the lab's shared devfile
+# instead: replace "components" and "commands" with
+#   parent:
+#     uri: https://{{ gitlab_host }}/parasol/devfiles/-/raw/main/devfile.yaml
+components:
+  - name: development-tooling
+    container:
+      image: image-registry.openshift-image-registry.svc:5000/workspace-images/parasol-insurance:latest
+      env:
+        - name: VSCODE_DEFAULT_WORKSPACE
+          value: "$(PROJECT_SOURCE)/vscode.code-workspace"
+        - name: QUARKUS_HTTP_HOST
+          value: 0.0.0.0
+        - name: MAVEN_OPTS
+          value: "-Dmaven.repo.local=/home/user/.m2/repository"
+        - name: DOCKER_HOST
+          value: unix:///tmp/podman.sock
+        - name: TESTCONTAINERS_RYUK_DISABLED
+          value: "true"
+        - name: QUARKUS_ANALYTICS_DISABLED
+          value: "true"
+        - name: ENCLAVE_MODEL_ENDPOINT
+          value: "http://vllm-predictor.redhat-ods-applications.svc:8080/v1"
+        - name: RHDH_MCP_ENDPOINT
+          value: "http://backstage-developer-hub.rhdh.svc:7007/api/mcp-actions"
+        - name: MAVEN_MIRROR_POLICY
+          value: "enclave-mirror-only"
+      memoryLimit: 5Gi
+      cpuLimit: 2500m
+      volumeMounts:
+        - name: m2
+          path: /home/user/.m2
+      endpoints:
+        - name: quarkus-dev
+          targetPort: 8080
+          exposure: public
+          secure: false
+          protocol: https
+        - name: debug
+          targetPort: 5005
+          exposure: none
+          secure: false
+          protocol: tcp
+        - name: tests
+          targetPort: 8081
+          exposure: none
+          secure: false
+          protocol: tcp
+  - name: m2
+    volume:
+      size: 1G
+  - name: prep-workspace
+    container:
+      image: image-registry.openshift-image-registry.svc:5000/openshift/cli:latest
+      command:
+        - /bin/bash
+      args:
+        - -c
+        - mkdir -p /projects/.bin && cp /usr/bin/oc /projects/.bin/oc && cp /usr/bin/kubectl /projects/.bin/kubectl
+      mountSources: true
+      sourceMapping: /projects
+      memoryRequest: 128Mi
+      memoryLimit: 256Mi
+      cpuRequest: 10m
+      cpuLimit: 200m
+      env:
+        - name: HOME
+          value: /home/user
+commands:
+  - id: prep-workspace
+    apply:
+      component: prep-workspace
+      label: Pre Start Prep
+  - id: package
+    exec:
+      label: "1. Package the application"
+      component: development-tooling
+      commandLine: "./mvnw package"
+      group:
+        kind: build
+        isDefault: true
+  - id: start-dev
+    exec:
+      label: "2. Start Development mode (Hot reload + debug)"
+      component: development-tooling
+      commandLine: "./mvnw compile quarkus:dev -Dquarkus.analytics.disabled=true"
+      group:
+        kind: run
+        isDefault: true
+  - id: init-podman-socket
+    exec:
+      label: "Start podman socket"
+      component: development-tooling
+      commandLine: |
+        podman system service --time=0 unix:///tmp/podman.sock &
+        sleep 2
+        if [ -S /tmp/podman.sock ]; then echo "Podman socket ready"; else echo "WARNING: no podman socket"; fi
+      group:
+        kind: build
+events:
+  preStart:
+    - prep-workspace
+  postStart:
+    - init-podman-socket

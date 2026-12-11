@@ -1,0 +1,56 @@
+# Fleet Readiness OS: image mode RHEL with the Edge Manager agent, greenboot, and Fleet Readiness
+# as two quadlets (app and database). The app and database images are logically bound, so bootc
+# pulls them with the OS update, before the reboot, while the link window is open.
+#
+# Build args: BASE (rhel-bootc), RHEM_REPO (the Edge Manager repository, enabled from the build
+# host's entitlement), REGISTRY (where APP_IMAGE and DB_IMAGE live), APP_IMAGE, DB_IMAGE,
+# MAX_BOOT_ATTEMPTS, BREAK=true for the bad build, whose app never becomes ready, and OS_NAME and
+# OS_VERSION, the image's name and the release it carries. bootc status shows OS_VERSION from the
+# version label, and os-release names the image and release on the device itself.
+# Build it on a registered RHEL host (RHEM 1.4, "Building a bootc operating system image").
+# The build context holds registry-ca.pem, the CA that signs REGISTRY's certificate.
+ARG BASE
+FROM ${BASE}
+
+ARG RHEM_REPO
+ARG REGISTRY
+ARG APP_IMAGE
+ARG DB_IMAGE
+ARG MAX_BOOT_ATTEMPTS=3
+ARG BREAK=false
+ARG OS_NAME
+ARG OS_VERSION
+
+LABEL org.opencontainers.image.title="Fleet Readiness OS" \
+      org.opencontainers.image.version="${OS_VERSION}"
+
+# cloud-init.target is enabled by hand, as RHEM 1.4 shows for virtual machine images. The update
+# timer is masked so only Edge Manager rolls out OS images (the 1.4.1 agent RPM does not mask it).
+RUN dnf config-manager --set-enabled ${RHEM_REPO} \
+ && dnf -y install flightctl-agent greenboot greenboot-default-health-checks cloud-init qemu-guest-agent \
+ && dnf clean all \
+ && systemctl enable flightctl-agent.service qemu-guest-agent.service \
+ && ln -s ../cloud-init.target /usr/lib/systemd/system/default.target.wants/cloud-init.target \
+ && systemctl mask bootc-fetch-apply-updates.timer
+
+COPY registry-ca.pem /etc/containers/certs.d/${REGISTRY}/ca.crt
+COPY quadlets/ /usr/share/containers/systemd/
+COPY greenboot/50-fleet-readiness.sh /usr/lib/greenboot/check/required.d/50-fleet-readiness.sh
+COPY journald-persistent.conf /usr/lib/systemd/journald.conf.d/50-persistent.conf
+
+RUN sed -i "s|@APP_IMAGE@|${APP_IMAGE}|" /usr/share/containers/systemd/fleet-readiness.container \
+ && sed -i "s|@DB_IMAGE@|${DB_IMAGE}|" /usr/share/containers/systemd/fleet-readiness-db.container \
+ && mkdir -p /usr/lib/bootc/bound-images.d /etc/greenboot \
+ && ln -s /usr/share/containers/systemd/fleet-readiness.container /usr/lib/bootc/bound-images.d/ \
+ && ln -s /usr/share/containers/systemd/fleet-readiness-db.container /usr/lib/bootc/bound-images.d/ \
+ && echo "GREENBOOT_MAX_BOOT_ATTEMPTS=${MAX_BOOT_ATTEMPTS}" > /etc/greenboot/greenboot.conf \
+ && chmod 0755 /usr/lib/greenboot/check/required.d/50-fleet-readiness.sh \
+ && if [ "${BREAK}" = "true" ]; then \
+      mkdir -p /usr/share/containers/systemd/fleet-readiness.container.d \
+      && printf '[Container]\nEnvironment=POSTGRESQL_HOST=fleet-readiness-db-wrong\n' \
+         > /usr/share/containers/systemd/fleet-readiness.container.d/90-bad-build.conf; \
+    fi \
+ && sed -i '/^IMAGE_ID=/d; /^IMAGE_VERSION=/d' /usr/lib/os-release \
+ && printf 'IMAGE_ID=%s\nIMAGE_VERSION=%s\n' "${OS_NAME}" "${OS_VERSION}" >> /usr/lib/os-release
+
+RUN bootc container lint

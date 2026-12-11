@@ -1,0 +1,45 @@
+# The two fleets the guided demo shows: the canary (the hub's kit) and the field fleet (Site A's two
+# kits and Site B's one), which rolls in one wave with at most one kit down per site. Both start on
+# os_good, the last good release. A fleet that exists is left alone, so a rerun never
+# undoes a rollout in progress; 85-reset.yml puts both back for another take.
+- name: Fleets
+  hosts: rhem
+  gather_facts: false
+  vars:
+    fleet_dir: /var/tmp/edge-fleets
+  tasks:
+    - name: Fleet directory
+      ansible.builtin.file:
+        path: "{{ fleet_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Existing fleets
+      ansible.builtin.command: flightctl get fleets -o json
+      register: existing
+      changed_when: false
+
+    - name: Fleet definitions
+      ansible.builtin.template:
+        src: ../templates/fleet.yaml.j2
+        dest: "{{ fleet_dir }}/{{ fleets[item] }}.yaml"
+        mode: "0600"
+      vars:
+        role: "{{ item }}"
+      loop: [canary, field]
+
+    - name: Create the fleets that are missing
+      ansible.builtin.command: flightctl apply -f {{ fleet_dir }}/{{ fleets[item] }}.yaml
+      loop: [canary, field]
+      when: fleets[item] not in ((existing.stdout | from_json)['items'] | map(attribute='metadata.name') | list)
+
+    - name: Each fleet holds its kits
+      ansible.builtin.command: flightctl get devices -l fleet={{ fleets[item] }} -o json
+      register: members
+      changed_when: false
+      until: >-
+        (members.stdout | from_json)['items'] | map(attribute='metadata.owner', default='') | unique
+        == ['Fleet/' + fleets[item]]
+      retries: 20
+      delay: 10
+      loop: [canary, field]

@@ -1,0 +1,35 @@
+# AAP 2.7 containerized, growth topology on one host, without automation hub.
+[automationgateway]
+{{ aap_host }} ansible_connection=local
+
+[automationcontroller]
+{{ aap_host }} ansible_connection=local
+
+[automationeda]
+{{ aap_host }} ansible_connection=local
+
+[database]
+{{ aap_host }} ansible_connection=local
+
+[all:vars]
+ansible_user=edge-admin
+postgresql_admin_username=postgres
+postgresql_admin_password={{ pg_password }}
+registry_username={{ registry_username }}
+registry_password={{ registry_password }}
+redis_mode=standalone
+automationmetrics_skip_install=true
+
+gateway_admin_password={{ aap_admin_password }}
+gateway_pg_host={{ aap_host }}
+gateway_pg_password={{ pg_password }}
+
+controller_admin_password={{ aap_admin_password }}
+controller_pg_host={{ aap_host }}
+controller_pg_password={{ pg_password }}
+controller_percent_memory_capacity=0.5
+controller_license_file={{ install_dir }}/manifest.zip
+
+eda_admin_password={{ aap_admin_password }}
+eda_pg_host={{ aap_host }}
+eda_pg_password={{ pg_password }}

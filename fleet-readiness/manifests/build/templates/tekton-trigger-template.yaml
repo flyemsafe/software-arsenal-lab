@@ -1,0 +1,51 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: fleet-readiness-tag-template
+  namespace: {{ .Values.namespace }}
+spec:
+  params:
+    - name: git-tag
+    - name: git-revision
+    - name: tagger-email
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: fleet-readiness-tag-promote-
+        namespace: {{ .Values.namespace }}
+        labels:
+          backstage.io/kubernetes-id: fleet-readiness
+          app.kubernetes.io/name: fleet-readiness
+      spec:
+        pipelineRef:
+          name: fleet-readiness-tag-promote
+        params:
+          - name: git-tag
+            value: $(tt.params.git-tag)
+          - name: git-revision
+            value: $(tt.params.git-revision)
+          - name: tagger-email
+            value: $(tt.params.tagger-email)
+        workspaces:
+          - name: source
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 2Gi
+          - name: basic-auth
+            secret:
+              secretName: gitlab-basic-auth
+          - name: dockerconfig
+            secret:
+              secretName: quay-push-secret
+          - name: maven-cache
+            persistentVolumeClaim:
+              claimName: maven-cache
+          - name: maven-settings
+            secret:
+              secretName: maven-settings
+              optional: true

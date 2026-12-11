@@ -1,0 +1,399 @@
+diff --git a/openapi.yaml b/openapi.yaml
+index 7664ebb..f8f1036 100644
+--- a/openapi.yaml
++++ b/openapi.yaml
+@@ -1,7 +1,7 @@
+ openapi: "3.0.3"
+ info:
+   title: Aircraft Status Board API
+-  version: "1.0.4"
++  version: "1.1.0"
+   description: >-
+     API of Aircraft Status Board, the app an aviation maintenance company runs on its unit server: aircraft status,
+     maintenance work orders, the serial-numbered components installed on each aircraft, and problem reports.
+@@ -141,6 +141,33 @@ paths:
+                 $ref: "#/components/schemas/WorkOrder"
+         "404":
+           description: No work order with that number
++  /api/controlled-exchange/candidates:
++    get:
++      summary: Controlled exchange candidates
++      description: >-
++        For each NMCS aircraft waiting on a part with a valid requisition past needBy, lists verified
++        serviceable donor components meeting AR 750-1 and DA PAM 750-1 screening conditions.
++      operationId: getControlledExchangeCandidates
++      parameters:
++        - name: needBy
++          in: query
++          required: false
++          description: Mission need-by date. Defaults to tomorrow on the server clock.
++          schema:
++            type: string
++            format: date
++            example: "2026-11-30"
++      responses:
++        "200":
++          description: Candidate recipients and eligible donor components
++          content:
++            application/json:
++              schema:
++                type: array
++                items:
++                  $ref: "#/components/schemas/ControlledExchangeNeed"
++        "400":
++          description: needBy is not a valid ISO-8601 date
+   /api/problem-reports:
+     get:
+       summary: List problem reports filed on this server
+@@ -200,7 +227,7 @@ components:
+           example: Aircraft Status Board
+         version:
+           type: string
+-          example: 1.0.4
++          example: 1.1.0
+         builtOn:
+           type: string
+           format: date-time
+@@ -347,6 +374,59 @@ components:
+         installedOn:
+           type: string
+           format: date
++    ControlledExchangeNeed:
++      type: object
++      properties:
++        workOrderNumber:
++          type: string
++          example: WO-DEMO-0142
++        tailNumber:
++          type: string
++          example: NX-104
++        partNumber:
++          type: string
++          example: DEMO-PN-2041
++        partNomenclature:
++          type: string
++          example: Hydraulic pump, engine driven
++        documentNumber:
++          type: string
++          example: DEMO-DOC-0401
++        partsExpectedOn:
++          type: string
++          format: date
++          nullable: true
++          example: "2026-12-18"
++        lastSync:
++          type: string
++          example: "2026-11-29T05:00:00"
++        dataAgeMinutes:
++          type: integer
++          example: 120
++        feedStatus:
++          type: string
++          enum: [CURRENT, UNVERIFIED_FEED_AGE]
++          example: CURRENT
++        donors:
++          type: array
++          items:
++            $ref: "#/components/schemas/ControlledExchangeDonor"
++    ControlledExchangeDonor:
++      type: object
++      properties:
++        tailNumber:
++          type: string
++          example: NX-107
++        status:
++          $ref: "#/components/schemas/AircraftStatus"
++        maintenanceLock:
++          $ref: "#/components/schemas/MaintenanceLock"
++        serialNumber:
++          type: string
++          example: DEMO-SN-0071
++        remainingLifeTenths:
++          type: integer
++          example: 640
+     NewProblemReport:
+       type: object
+       required: [whatHappened]
+diff --git a/src/main/java/com/example/readiness/ControlledExchangeResource.java b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+new file mode 100644
+index 0000000..e417f17
+--- /dev/null
++++ b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+@@ -0,0 +1,142 @@
++package com.example.readiness;
++
++import java.time.Duration;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++import java.time.format.DateTimeParseException;
++import java.util.Comparator;
++import java.util.EnumSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.function.Function;
++import java.util.stream.Collectors;
++
++import org.jboss.logging.Logger;
++
++import com.example.readiness.model.Aircraft;
++import com.example.readiness.model.AircraftStatus;
++import com.example.readiness.model.InstalledComponent;
++import com.example.readiness.model.MaintenanceLock;
++import com.example.readiness.model.WorkOrder;
++import com.example.readiness.model.WorkOrderStatus;
++import com.example.readiness.repository.AircraftRepository;
++import com.example.readiness.repository.InstalledComponentRepository;
++import com.example.readiness.repository.WorkOrderRepository;
++
++import jakarta.ws.rs.BadRequestException;
++import jakarta.ws.rs.GET;
++import jakarta.ws.rs.Path;
++import jakarta.ws.rs.Produces;
++import jakarta.ws.rs.QueryParam;
++import jakarta.ws.rs.core.MediaType;
++
++/**
++ * Governed controlled exchange candidates endpoint (FR-118, v1.1.0).
++ * Enforces docs/specs/controlled-exchange-spec.md and docs/specs/maintenance-feed-icd.md:
++ *   - AR 750-1 para 4-11 recipient and donor status screening (never FMC);
++ *   - DA PAM 750-1 maintenance shop lock exclusion (NONE only; excludes PHASE and ENGINE_TEARDOWN);
++ *   - DA PAM 750-1 minimum 20.0 flight hours remaining (remainingLifeTenths >= 200);
++ *   - Disconnected feed provenance (lastSync, dataAgeMinutes, CURRENT vs UNVERIFIED_FEED_AGE).
++ */
++@Path("/api/controlled-exchange")
++@Produces(MediaType.APPLICATION_JSON)
++public class ControlledExchangeResource {
++
++    static final Set<AircraftStatus> DONOR_STATUSES =
++            EnumSet.of(AircraftStatus.NMCS, AircraftStatus.NMCM, AircraftStatus.PMC);
++
++    /** 20.0 flight hours encoded in tenths of an hour per docs/specs/maintenance-feed-icd.md. */
++    static final int MIN_REMAINING_LIFE_TENTHS = 200;
++
++    /** 6 hours (360 minutes) maximum feed age before marking candidates UNVERIFIED_FEED_AGE. */
++    static final long MAX_CURRENT_FEED_AGE_MINUTES = 360L;
++
++    private static final Logger LOG = Logger.getLogger(ControlledExchangeResource.class);
++
++    private final WorkOrderRepository workOrders;
++    private final AircraftRepository aircraft;
++    private final InstalledComponentRepository components;
++    private final FleetSettings settings;
++    private final AppClock clock;
++
++    public ControlledExchangeResource(WorkOrderRepository workOrders, AircraftRepository aircraft,
++            InstalledComponentRepository components, FleetSettings settings, AppClock clock) {
++        this.workOrders = workOrders;
++        this.aircraft = aircraft;
++        this.components = components;
++        this.settings = settings;
++        this.clock = clock;
++    }
++
++    public record Donor(String tailNumber, AircraftStatus status, MaintenanceLock maintenanceLock,
++            String serialNumber, int remainingLifeTenths) {
++    }
++
++    public record Need(String workOrderNumber, String tailNumber, String partNumber, String partNomenclature,
++            String documentNumber, LocalDate partsExpectedOn, LocalDateTime lastSync, long dataAgeMinutes,
++            String feedStatus, List<Donor> donors) {
++    }
++
++    static String classifyFeedStatus(long dataAgeMinutes) {
++        return dataAgeMinutes <= MAX_CURRENT_FEED_AGE_MINUTES ? "CURRENT" : "UNVERIFIED_FEED_AGE";
++    }
++
++    @GET
++    @Path("/candidates")
++    public List<Need> candidates(@QueryParam("needBy") String needBy) {
++        LocalDate cutoff = needByDate(needBy);
++        LocalDateTime lastSync = settings.lastSync();
++        long dataAgeMinutes = Math.max(0L, Duration.between(lastSync, clock.now()).toMinutes());
++        String feedStatus = classifyFeedStatus(dataAgeMinutes);
++
++        LOG.debugf("Controlled exchange candidates, needBy=%s, dataAgeMinutes=%d, feedStatus=%s",
++                cutoff, dataAgeMinutes, feedStatus);
++
++        Map<String, Aircraft> byTail = aircraft.listAll().stream()
++                .collect(Collectors.toMap(Aircraft::getTailNumber, Function.identity()));
++
++        return workOrders.listByStatus(WorkOrderStatus.AWAITING_PARTS).stream()
++                .filter(wo -> {
++                    Aircraft recipient = byTail.get(wo.getTailNumber());
++                    return recipient != null && recipient.getStatus() == AircraftStatus.NMCS;
++                })
++                .filter(wo -> wo.getRequisitionNumber() != null && !wo.getRequisitionNumber().isBlank())
++                .filter(wo -> wo.getPartsExpectedOn() == null || wo.getPartsExpectedOn().isAfter(cutoff))
++                .sorted(Comparator.comparing(WorkOrder::getTailNumber))
++                .map(wo -> new Need(wo.getWorkOrderNumber(), wo.getTailNumber(), wo.getPartNumber(),
++                        wo.getPartNomenclature(), wo.getRequisitionNumber(), wo.getPartsExpectedOn(),
++                        lastSync, dataAgeMinutes, feedStatus, donorsFor(wo, byTail)))
++                .toList();
++    }
++
++    private LocalDate needByDate(String needBy) {
++        if (needBy == null || needBy.isBlank()) {
++            return clock.now().toLocalDate().plusDays(1);
++        }
++        try {
++            return LocalDate.parse(needBy);
++        } catch (DateTimeParseException e) {
++            throw new BadRequestException("needBy must be an ISO-8601 date such as 2026-11-30.", e);
++        }
++    }
++
++    private List<Donor> donorsFor(WorkOrder need, Map<String, Aircraft> byTail) {
++        return components.listByPartNumber(need.getPartNumber()).stream()
++                .filter(InstalledComponent::isServiceable)
++                .filter(c -> !c.getTailNumber().equals(need.getTailNumber()))
++                .filter(c -> c.getRemainingLifeTenths() >= MIN_REMAINING_LIFE_TENTHS)
++                .filter(c -> {
++                    Aircraft donor = byTail.get(c.getTailNumber());
++                    return donor != null
++                            && DONOR_STATUSES.contains(donor.getStatus())
++                            && donor.getMaintenanceLock() == MaintenanceLock.NONE;
++                })
++                .map(c -> {
++                    Aircraft donor = byTail.get(c.getTailNumber());
++                    return new Donor(c.getTailNumber(), donor.getStatus(), donor.getMaintenanceLock(),
++                            c.getSerialNumber(), c.getRemainingLifeTenths());
++                })
++                .toList();
++    }
++}
+diff --git a/src/main/resources/application.properties b/src/main/resources/application.properties
+index a772534..865337e 100644
+--- a/src/main/resources/application.properties
++++ b/src/main/resources/application.properties
+@@ -17,7 +17,7 @@ quarkus.hibernate-orm.sql-load-script=import.sql
+ 
+ # What this server runs and where it is in the story. The sample data is set at 29 NOV 26 0700 local,
+ # with the link to the system of record down since 0520. Remove fleet.clock to use the real clock.
+-fleet.version=1.0.4
++fleet.version=1.1.0
+ fleet.built-on=2026-11-12T16:20:00Z
+ fleet.installed-on=2026-11-14T02:14:00Z
+ fleet.server-name=Unit server, D Co
+diff --git a/src/test/java/com/example/readiness/ControlledExchangeSpecTest.java b/src/test/java/com/example/readiness/ControlledExchangeSpecTest.java
+new file mode 100644
+index 0000000..4bb4d4c
+--- /dev/null
++++ b/src/test/java/com/example/readiness/ControlledExchangeSpecTest.java
+@@ -0,0 +1,82 @@
++package com.example.readiness;
++
++import static io.restassured.RestAssured.given;
++import static org.hamcrest.Matchers.contains;
++import static org.hamcrest.Matchers.empty;
++import static org.hamcrest.Matchers.equalTo;
++import static org.hamcrest.Matchers.everyItem;
++import static org.hamcrest.Matchers.greaterThanOrEqualTo;
++import static org.hamcrest.Matchers.hasItem;
++import static org.hamcrest.Matchers.not;
++
++import org.junit.jupiter.api.Test;
++
++import io.quarkus.test.junit.QuarkusTest;
++
++/**
++ * Spec-anchored pipeline regression suite traced to docs/specs/controlled-exchange-spec.md
++ * and docs/specs/maintenance-feed-icd.md.
++ */
++@QuarkusTest
++class ControlledExchangeSpecTest {
++
++    private static final String CANDIDATES = "/api/controlled-exchange/candidates";
++
++    @Test
++    void listsOnlyGroundedRecipientsWithValidRequisitionPastCutoff() {
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("tailNumber", contains("NX-104", "NX-107", "NX-111"));
++    }
++
++    @Test
++    void excludesComponentsBelowTwentyFlightHoursEncodedInTenths() {
++        // DEMO-SN-0093 on NX-110 has remainingLifeTenths = 150 (15.0 hr < 20.0 hr minimum).
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("donors.flatten().serialNumber", not(hasItem("DEMO-SN-0093")))
++                .body("donors.flatten().remainingLifeTenths", everyItem(greaterThanOrEqualTo(200)));
++    }
++
++    @Test
++    void excludesAircraftHeldInPhaseOrEngineTeardownLocks() {
++        // NX-109 is in PHASE and NX-105 is in ENGINE_TEARDOWN; neither may donate automatically.
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("donors.flatten().tailNumber", not(hasItem("NX-109")))
++                .body("donors.flatten().tailNumber", not(hasItem("NX-105")))
++                .body("find { it.tailNumber == 'NX-104' }.donors.tailNumber", contains("NX-107", "NX-111"))
++                .body("find { it.tailNumber == 'NX-107' }.donors", empty())
++                .body("find { it.tailNumber == 'NX-111' }.donors.tailNumber", contains("NX-104", "NX-107", "NX-110"));
++    }
++
++    @Test
++    void neverRecommendsFmcAircraftOrUnserviceableComponents() {
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("donors.flatten().status", everyItem(not(equalTo("FMC"))))
++                .body("donors.flatten().serialNumber", not(hasItem("DEMO-SN-0064")))
++                .body("donors.flatten().serialNumber", not(hasItem("DEMO-SN-0120")));
++    }
++
++    @Test
++    void includesFeedProvenanceAndStalenessClassification() {
++        given().queryParam("needBy", "2026-11-30")
++                .when().get(CANDIDATES)
++                .then().statusCode(200)
++                .body("lastSync", everyItem(equalTo("2026-11-29T05:00:00")))
++                .body("dataAgeMinutes", everyItem(equalTo(120)))
++                .body("feedStatus", everyItem(equalTo("CURRENT")));
++    }
++
++    @Test
++    void rejectsMalformedNeedByWithBadRequest() {
++        given().queryParam("needBy", "tomorrow")
++                .when().get(CANDIDATES)
++                .then().statusCode(400);
++    }
++}
+diff --git a/src/test/java/com/example/readiness/FeedStalenessUnitTest.java b/src/test/java/com/example/readiness/FeedStalenessUnitTest.java
+new file mode 100644
+index 0000000..7d73077
+--- /dev/null
++++ b/src/test/java/com/example/readiness/FeedStalenessUnitTest.java
+@@ -0,0 +1,15 @@
++package com.example.readiness;
++
++import static org.junit.jupiter.api.Assertions.assertEquals;
++
++import org.junit.jupiter.api.Test;
++
++class FeedStalenessUnitTest {
++
++    @Test
++    void classifiesCurrentWithinSixHoursAndUnverifiedBeyondSixHours() {
++        assertEquals("CURRENT", ControlledExchangeResource.classifyFeedStatus(120L));
++        assertEquals("CURRENT", ControlledExchangeResource.classifyFeedStatus(360L));
++        assertEquals("UNVERIFIED_FEED_AGE", ControlledExchangeResource.classifyFeedStatus(361L));
++    }
++}
+diff --git a/src/test/java/com/example/readiness/InfoResourceTest.java b/src/test/java/com/example/readiness/InfoResourceTest.java
+index 3843d9a..385a37a 100644
+--- a/src/test/java/com/example/readiness/InfoResourceTest.java
++++ b/src/test/java/com/example/readiness/InfoResourceTest.java
+@@ -14,7 +14,7 @@ class InfoResourceTest {
+     void reportsVersionClockAndLink() {
+         given().when().get("/api/info")
+                 .then().statusCode(200)
+-                .body("version", equalTo("1.0.4"))
++                .body("version", equalTo("1.1.0"))
+                 .body("maintainingUnit", equalTo("D Co (AMC), 9-99 AVN (NOTIONAL)"))
+                 .body("localTime", equalTo("2026-11-29T07:00:00"))
+                 .body("link.up", equalTo(false))

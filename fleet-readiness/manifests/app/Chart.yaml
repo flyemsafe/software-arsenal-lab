@@ -1,0 +1,5 @@
+apiVersion: v2
+name: fleet-readiness-app
+description: Fleet Readiness application deployment (one release per environment)
+type: application
+version: 0.1.0

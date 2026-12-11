@@ -1,0 +1,183 @@
+# Four kit VMs booting Fleet Readiness OS os_boot, enrolled in Edge Manager through cloud-init (late
+# binding, flightctl v1.4.1 "Provisioning on Red Hat OpenShift Virtualization"), then approved with
+# their site and fleet labels from the inventory, and Fleet Readiness running on each with the boot
+# marked good.
+- name: Enrollment configuration
+  hosts: rhem
+  gather_facts: false
+  tasks:
+    - name: Enrollment certificate, embedded in an agent configuration
+      ansible.builtin.command: flightctl certificate request --signer=enrollment --expiration=365d --output=embedded
+      register: enrollment
+      changed_when: false
+      no_log: true
+
+- name: Kit VMs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: Kit VM, disk and cloud-init per kit
+      ansible.builtin.command: oc apply -f -
+      args:
+        stdin: "{{ lookup('ansible.builtin.template', '../templates/cluster/kit.yaml.j2') }}"
+      vars:
+        kit: "{{ item }}"
+        kit_site: "{{ hostvars[item]['site'] }}"
+        ssh_pubkey: "{{ lookup('ansible.builtin.file', edge_ssh_key + '.pub') }}"
+        agent_config: >-
+          {{ hostvars['rhem']['enrollment']['stdout'] | from_yaml
+             | combine({'default-labels': {'alias': item, 'site': hostvars[item]['site'], 'fleet': hostvars[item]['fleet']}}) }}
+      loop: "{{ groups['kits'] }}"
+      no_log: true
+
+    - name: Kit VMs running (the first boot imports the disk)
+      ansible.builtin.command: oc get vmi {{ item }} -n {{ edge_namespace }} -o jsonpath={.status.phase}
+      register: kit_phase
+      until: kit_phase.stdout == 'Running'
+      retries: 90
+      delay: 20
+      changed_when: false
+      loop: "{{ groups['kits'] }}"
+
+- name: Approve the kits' enrollment requests
+  hosts: rhem
+  gather_facts: false
+  tasks:
+    - name: Enrollment requests from every kit
+      ansible.builtin.command: flightctl get enrollmentrequests -o json
+      register: requests
+      changed_when: false
+      until: >-
+        (requests.stdout | from_json)['items'] | map(attribute='spec.labels.alias', default='')
+        | select('in', groups['kits']) | list | length >= groups['kits'] | length
+      retries: 60
+      delay: 15
+
+    - name: Approve with the inventory's labels
+      ansible.builtin.command: >-
+        flightctl approve
+        -l alias={{ er.spec.labels.alias }}
+        -l site={{ hostvars[er.spec.labels.alias]['site'] }}
+        -l fleet={{ hostvars[er.spec.labels.alias]['fleet'] }}
+        enrollmentrequest/{{ er.metadata.name }}
+      loop: >-
+        {{ (requests.stdout | from_json)['items']
+           | selectattr('spec.labels.alias', 'defined')
+           | selectattr('spec.labels.alias', 'in', groups['kits'])
+           | rejectattr('status.approval.approved', 'defined')
+           | list }}
+      loop_control:
+        loop_var: er
+        label: "{{ er.spec.labels.alias }}"
+
+    - name: Every kit online
+      ansible.builtin.command: flightctl get devices -o json
+      register: devices
+      changed_when: false
+      until: >-
+        (devices.stdout | from_json)['items']
+        | selectattr('status.summary.status', 'eq', 'Online') | list | length >= groups['kits'] | length
+      retries: 40
+      delay: 15
+
+    - name: Edge Manager organizations
+      ansible.builtin.command: flightctl get organizations -o json
+      register: rhem_orgs
+      changed_when: false
+
+# A kit approved before its site or fleet changed in the inventory keeps its old labels. The CLI has
+# no label command, so the API takes a JSON patch for them.
+- name: Kit labels follow the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  tasks:
+    - name: Saved tokens
+      ansible.builtin.include_vars:
+        file: "{{ edge_tokens_file }}"
+        name: edge_tokens
+      no_log: true
+
+    - name: The lab's organization
+      ansible.builtin.set_fact:
+        rhem_org_id: "{{ (hostvars['rhem']['rhem_orgs']['stdout'] | from_json)['items'] | selectattr('spec.externalId', 'equalto', aap_org) | map(attribute='metadata.name') | first }}"
+
+    - name: Labels from the inventory
+      ansible.builtin.uri:
+        url: https://{{ rhem_host }}/api/v1/devices/{{ dev.metadata.name }}?org_id={{ rhem_org_id }}
+        method: PATCH
+        headers:
+          Authorization: Bearer {{ edge_tokens.aap_admin }}
+          Content-Type: application/json-patch+json
+        ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+        body_format: json
+        body: [{op: replace, path: /metadata/labels, value: "{{ dev.metadata.labels | combine(wanted) }}"}]
+      vars:
+        wanted: {site: "{{ hostvars[dev.metadata.labels.alias]['site'] }}", fleet: "{{ hostvars[dev.metadata.labels.alias]['fleet'] }}"}
+      loop: >-
+        {{ (hostvars['rhem']['devices']['stdout'] | from_json)['items']
+           | selectattr('metadata.labels.alias', 'in', groups['kits']) | list }}
+      loop_control:
+        loop_var: dev
+        label: "{{ dev.metadata.labels.alias }}"
+      when: dev.metadata.labels.site != wanted.site or dev.metadata.labels.fleet != wanted.fleet
+      changed_when: true
+      no_log: true
+
+# A disk from bootc-image-builder leaves the bound image storage unlabeled, so the Fleet Readiness
+# database cannot start, the app never reports ready and greenboot fails the first boots. Once the
+# boot counter runs out, GRUB sends every later deployment to the fallback entry, so no update can
+# boot. Label the storage, start the app, and once it is ready mark the boot good as greenboot would.
+- name: Fleet Readiness runs and the boot is marked good
+  hosts: kits
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Bound image storage label
+      ansible.builtin.command: stat -c %C /sysroot/ostree/bootc/storage
+      register: storage_label
+      changed_when: false
+
+    - name: Storage labelled like podman's store
+      ansible.builtin.script: ../files/bootc-storage-labels.sh
+      when: "'unlabeled_t' in storage_label.stdout"
+
+    - name: Units cleared after the failed starts
+      ansible.builtin.command: systemctl reset-failed fleet-readiness-db.service fleet-readiness.service
+      when: "'unlabeled_t' in storage_label.stdout"
+      changed_when: true
+
+    - name: Fleet Readiness started
+      ansible.builtin.systemd_service:
+        name: fleet-readiness.service
+        state: started
+
+    - name: Fleet Readiness ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8080/q/health/ready
+      register: ready
+      until: ready.status == 200
+      retries: 36
+      delay: 5
+
+    - name: Boot state
+      ansible.builtin.command: grub2-editenv - list
+      register: grubenv
+      changed_when: false
+
+    # /boot is read-only; it is remounted read-write only inside this command's mount namespace.
+    - name: Boot marked good and the boot counter cleared
+      ansible.builtin.command: >-
+        unshare -m /bin/sh -ec 'mount -o remount,rw /boot;
+        grub2-editenv - set boot_success=1; grub2-editenv - unset boot_counter'
+      when: >-
+        'boot_success=1' not in grubenv.stdout_lines
+        or grubenv.stdout_lines | select('match', '^boot_counter=') | list | length > 0
+      changed_when: true

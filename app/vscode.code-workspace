@@ -1,0 +1,26 @@
+{
+  "folders": [
+    {
+      "name": "fleet-readiness",
+      "path": "/projects/fleet-readiness"
+    }
+  ],
+  "extensions": {
+    "recommendations": [
+      "redhat.java",
+      "redhat.vscode-quarkus",
+      "redhat.vscode-yaml",
+      "redhat.fabric8-analytics",
+      "zoocodeorganization.zoo-code",
+      "mhutchie.git-graph"
+    ]
+  },
+  "settings": {
+    "workbench.colorTheme": "Dark Modern",
+    "editor.wordWrap": "on",
+    "java.server.launchMode": "Standard",
+    "java.configuration.updateBuildConfiguration": "automatic",
+    "zoo-code.autoImportSettingsPath": "/projects/zoo-code-settings.json",
+    "chat.disableAIFeatures": true
+  }
+}

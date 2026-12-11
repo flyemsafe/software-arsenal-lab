@@ -1,0 +1,19 @@
+[Unit]
+Description=Fleet Readiness
+Requires=fleet-readiness-db.service
+After=fleet-readiness-db.service
+
+[Container]
+# Logically bound images live in bootc's store, not podman's default one (RHEL image mode, 4.2).
+GlobalArgs=--storage-opt=additionalimagestore=/usr/lib/bootc/storage
+ContainerName=fleet-readiness
+Image=@APP_IMAGE@
+Network=fleet.network
+PublishPort=8080:8080
+Environment=POSTGRESQL_HOST=fleet-readiness-db
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

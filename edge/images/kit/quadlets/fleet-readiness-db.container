@@ -1,0 +1,17 @@
+[Unit]
+Description=Fleet Readiness database
+
+[Container]
+# Logically bound images live in bootc's store, not podman's default one (RHEL image mode, 4.2).
+GlobalArgs=--storage-opt=additionalimagestore=/usr/lib/bootc/storage
+ContainerName=fleet-readiness-db
+Image=@DB_IMAGE@
+Network=fleet.network
+Volume=fleet-readiness-db.volume:/var/lib/pgsql/data
+# The sample app's own database login, the defaults in app/src/main/resources/application.properties.
+Environment=POSTGRESQL_USER=readiness
+Environment=POSTGRESQL_DATABASE=readiness
+Environment=POSTGRESQL_PASSWORD=readiness
+
+[Install]
+WantedBy=multi-user.target

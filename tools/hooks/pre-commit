@@ -1,0 +1,5 @@
+#!/bin/sh
+# Lab-name and secret scan of the staged files. Install once per clone:
+#   git config core.hooksPath tools/hooks
+root=$(git rev-parse --show-toplevel) || exit 2
+exec python3 -I "$root/tools/leak-scan.py" --staged

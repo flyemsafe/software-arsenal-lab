@@ -1,0 +1,67 @@
+# Job template "Edge - Hold fleet", launched by the canary watch rulebook when a canary device
+# rolls back. Pins the canary fleet to its last good image and labels the field fleet
+# promotion=hold, so nobody promotes the rejected image while the cause is found.
+- name: Edge - Hold fleet
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/em.yml
+  tasks:
+    - name: Validate input from EDA
+      ansible.builtin.assert:
+        that:
+          - device is defined
+          - canary_fleet is defined
+          - field_fleet is defined
+
+    - name: Read the canary fleet
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ canary_fleet }}"
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+      register: canary
+
+    - name: Pin {{ canary_fleet }} to the last known good image
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ canary_fleet }}"
+        method: PUT
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+        body_format: json
+        body: >-
+          {{ canary.json | dict2items | rejectattr('key', 'eq', 'status') | items2dict
+             | combine({'spec': {'template': {'spec': {'os': {'image': good_image}}}}}, recursive=true) }}
+      vars:
+        good_image: >-
+          {{ canary.json.spec.template.spec.os.image | regex_replace(':[^:/]+$', '') }}:{{ canary.json.metadata.labels['last-good'] }}
+      changed_when: true
+
+    - name: Read the field fleet
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ field_fleet }}"
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+      register: field
+
+    - name: "Hold the field fleet: promotion=hold"
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ field_fleet }}"
+        method: PUT
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+        body_format: json
+        body: >-
+          {{ field.json | dict2items | rejectattr('key', 'eq', 'status') | items2dict
+             | combine({'metadata': {'labels': {'promotion': 'hold'}}}, recursive=true) }}
+      changed_when: true
+
+    - name: Incident record
+      ansible.builtin.debug:
+        msg:
+          - UPDATE REJECTED BY CANARY - FLEET HELD
+          - "device:   {{ device }} ({{ canary_fleet }})"
+          - "rejected: {{ rejected_image | default('unknown') }}"
+          - "running:  {{ running_image | default('unknown') }}"
+          - "action:   {{ canary_fleet }} pinned to {{ canary.json.metadata.labels['last-good'] }}; {{ field_fleet }} promotion=hold"
+          - "next:     fix the image, then run Edge - Promote patch"

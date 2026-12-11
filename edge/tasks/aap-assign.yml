@@ -1,0 +1,33 @@
+# Give one user one role on one object, unless the assignment exists. Inputs: assign_api
+# (/api/gateway/v1/, /api/controller/v2/ or /api/eda/v1/), assign_role (role definition name), assign_user_ansible_id,
+# assign_object_id. Runs as the AAP admin.
+- name: Role definition {{ assign_role }}
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}{{ assign_api }}role_definitions/?name={{ assign_role | urlencode }}
+    headers: "{{ aap_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: role_def
+  failed_when: role_def.json.count != 1
+
+- name: Existing assignment
+  ansible.builtin.uri:
+    url: >-
+      https://{{ aap_host }}{{ assign_api }}role_user_assignments/?role_definition={{ role_def.json.results[0].id
+      }}&object_id={{ assign_object_id }}&user__resource__ansible_id={{ assign_user_ansible_id }}
+    headers: "{{ aap_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: existing_assignment
+
+- name: Assign {{ assign_role }}
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}{{ assign_api }}role_user_assignments/
+    method: POST
+    headers: "{{ aap_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+    body_format: json
+    body:
+      role_definition: "{{ role_def.json.results[0].id }}"
+      user_ansible_id: "{{ assign_user_ansible_id }}"
+      object_id: "{{ assign_object_id | string }}"
+    status_code: [200, 201]
+  when: existing_assignment.json.count == 0

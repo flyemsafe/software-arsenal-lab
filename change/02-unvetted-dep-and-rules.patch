@@ -1,0 +1,242 @@
+diff --git a/openapi.yaml b/openapi.yaml
+index 7664ebb..49e11a6 100644
+--- a/openapi.yaml
++++ b/openapi.yaml
+@@ -1,7 +1,7 @@
+ openapi: "3.0.3"
+ info:
+   title: Aircraft Status Board API
+-  version: "1.0.4"
++  version: "1.1.0"
+   description: >-
+     API of Aircraft Status Board, the app an aviation maintenance company runs on its unit server: aircraft status,
+     maintenance work orders, the serial-numbered components installed on each aircraft, and problem reports.
+@@ -141,6 +141,33 @@ paths:
+                 $ref: "#/components/schemas/WorkOrder"
+         "404":
+           description: No work order with that number
++  /api/controlled-exchange/candidates:
++    get:
++      summary: Controlled exchange candidates
++      description: >-
++        For each NMCS aircraft waiting on a part with a valid requisition past needBy, lists verified
++        serviceable donor components meeting AR 750-1 and DA PAM 750-1 screening conditions.
++      operationId: getControlledExchangeCandidates
++      parameters:
++        - name: needBy
++          in: query
++          required: false
++          description: Mission need-by date. Defaults to tomorrow on the server clock.
++          schema:
++            type: string
++            format: date
++            example: "2026-11-30"
++      responses:
++        "200":
++          description: Candidate recipients and eligible donor components
++          content:
++            application/json:
++              schema:
++                type: array
++                items:
++                  $ref: "#/components/schemas/ControlledExchangeNeed"
++        "400":
++          description: needBy is not a valid ISO-8601 date
+   /api/problem-reports:
+     get:
+       summary: List problem reports filed on this server
+@@ -200,7 +227,7 @@ components:
+           example: Aircraft Status Board
+         version:
+           type: string
+-          example: 1.0.4
++          example: 1.1.0
+         builtOn:
+           type: string
+           format: date-time
+@@ -347,6 +374,44 @@ components:
+         installedOn:
+           type: string
+           format: date
++    ControlledExchangeNeed:
++      type: object
++      properties:
++        workOrderNumber:
++          type: string
++          example: WO-DEMO-0142
++        tailNumber:
++          type: string
++          example: NX-104
++        partNumber:
++          type: string
++          example: DEMO-PN-2041
++        partNomenclature:
++          type: string
++          example: Hydraulic pump, engine driven
++        documentNumber:
++          type: string
++          example: DEMO-DOC-0401
++        partsExpectedOn:
++          type: string
++          format: date
++          nullable: true
++          example: "2026-12-18"
++        donors:
++          type: array
++          items:
++            $ref: "#/components/schemas/ControlledExchangeDonor"
++    ControlledExchangeDonor:
++      type: object
++      properties:
++        tailNumber:
++          type: string
++          example: NX-107
++        status:
++          $ref: "#/components/schemas/AircraftStatus"
++        serialNumber:
++          type: string
++          example: DEMO-SN-0071
+     NewProblemReport:
+       type: object
+       required: [whatHappened]
+diff --git a/pom.xml b/pom.xml
+index 24f1650..ef2d5ca 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -30,7 +30,12 @@
+                 <type>pom</type>
+                 <scope>import</scope>
+             </dependency>
+-        </dependencies>
++            <dependency>
++            <groupId>commons-io</groupId>
++            <artifactId>commons-io</artifactId>
++            <version>2.6</version>
++        </dependency>
++    </dependencies>
+     </dependencyManagement>
+ 
+     <dependencies>
+diff --git a/src/main/java/com/example/readiness/ControlledExchangeResource.java b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+new file mode 100644
+index 0000000..61ce8f1
+--- /dev/null
++++ b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+@@ -0,0 +1,91 @@
++package com.example.readiness;
++
++import java.time.LocalDate;
++import java.util.Comparator;
++import java.util.EnumSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.stream.Collectors;
++
++import com.example.readiness.model.Aircraft;
++import com.example.readiness.model.AircraftStatus;
++import com.example.readiness.model.InstalledComponent;
++import com.example.readiness.model.WorkOrder;
++import com.example.readiness.model.WorkOrderStatus;
++import com.example.readiness.repository.AircraftRepository;
++import com.example.readiness.repository.InstalledComponentRepository;
++import com.example.readiness.repository.WorkOrderRepository;
++
++import jakarta.inject.Inject;
++import jakarta.ws.rs.GET;
++import jakarta.ws.rs.Path;
++import jakarta.ws.rs.Produces;
++import jakarta.ws.rs.QueryParam;
++import jakarta.ws.rs.core.MediaType;
++
++/**
++ * Ungoverned patch (stage 02): pulls unapproved commons-io 2.6 in pom.xml and introduces
++ * field injection (java:S6813), System.out logging (java:S106), and an empty catch block (java:S108).
++ */
++@Path("/api/controlled-exchange")
++@Produces(MediaType.APPLICATION_JSON)
++public class ControlledExchangeResource {
++
++    static final Set<AircraftStatus> DONOR_STATUSES =
++            EnumSet.of(AircraftStatus.NMCS, AircraftStatus.NMCM, AircraftStatus.PMC);
++
++    @Inject
++    WorkOrderRepository workOrders;
++
++    @Inject
++    AircraftRepository aircraft;
++
++    @Inject
++    InstalledComponentRepository components;
++
++    @Inject
++    AppClock clock;
++
++    public record Donor(String tailNumber, AircraftStatus status, String serialNumber) {
++    }
++
++    public record Need(String workOrderNumber, String tailNumber, String partNumber, String partNomenclature,
++            String documentNumber, LocalDate partsExpectedOn, List<Donor> donors) {
++    }
++
++    @GET
++    @Path("/candidates")
++    public List<Need> candidates(@QueryParam("needBy") String needBy) {
++        LocalDate date = clock.now().toLocalDate().plusDays(1);
++        try {
++            date = LocalDate.parse(needBy);
++        } catch (Exception e) {
++        }
++
++        System.out.println("Controlled exchange candidates, need by " + date);
++
++        LocalDate cutoff = date;
++        Map<String, AircraftStatus> status = aircraft.listAll().stream()
++                .collect(Collectors.toMap(Aircraft::getTailNumber, Aircraft::getStatus));
++
++        return workOrders.listByStatus(WorkOrderStatus.AWAITING_PARTS).stream()
++                .filter(wo -> status.get(wo.getTailNumber()) == AircraftStatus.NMCS)
++                .filter(wo -> wo.getRequisitionNumber() != null && !wo.getRequisitionNumber().isBlank())
++                .filter(wo -> wo.getPartsExpectedOn() == null || wo.getPartsExpectedOn().isAfter(cutoff))
++                .sorted(Comparator.comparing(WorkOrder::getTailNumber))
++                .map(wo -> new Need(wo.getWorkOrderNumber(), wo.getTailNumber(), wo.getPartNumber(),
++                        wo.getPartNomenclature(), wo.getRequisitionNumber(), wo.getPartsExpectedOn(),
++                        donorsFor(wo, status)))
++                .toList();
++    }
++
++    private List<Donor> donorsFor(WorkOrder need, Map<String, AircraftStatus> status) {
++        return components.listByPartNumber(need.getPartNumber()).stream()
++                .filter(InstalledComponent::isServiceable)
++                .filter(c -> !c.getTailNumber().equals(need.getTailNumber()))
++                .filter(c -> DONOR_STATUSES.contains(status.get(c.getTailNumber())))
++                .map(c -> new Donor(c.getTailNumber(), status.get(c.getTailNumber()), c.getSerialNumber()))
++                .toList();
++    }
++}
+diff --git a/src/main/resources/application.properties b/src/main/resources/application.properties
+index a772534..865337e 100644
+--- a/src/main/resources/application.properties
++++ b/src/main/resources/application.properties
+@@ -17,7 +17,7 @@ quarkus.hibernate-orm.sql-load-script=import.sql
+ 
+ # What this server runs and where it is in the story. The sample data is set at 29 NOV 26 0700 local,
+ # with the link to the system of record down since 0520. Remove fleet.clock to use the real clock.
+-fleet.version=1.0.4
++fleet.version=1.1.0
+ fleet.built-on=2026-11-12T16:20:00Z
+ fleet.installed-on=2026-11-14T02:14:00Z
+ fleet.server-name=Unit server, D Co
+diff --git a/src/test/java/com/example/readiness/InfoResourceTest.java b/src/test/java/com/example/readiness/InfoResourceTest.java
+index 3843d9a..385a37a 100644
+--- a/src/test/java/com/example/readiness/InfoResourceTest.java
++++ b/src/test/java/com/example/readiness/InfoResourceTest.java
+@@ -14,7 +14,7 @@ class InfoResourceTest {
+     void reportsVersionClockAndLink() {
+         given().when().get("/api/info")
+                 .then().statusCode(200)
+-                .body("version", equalTo("1.0.4"))
++                .body("version", equalTo("1.1.0"))
+                 .body("maintainingUnit", equalTo("D Co (AMC), 9-99 AVN (NOTIONAL)"))
+                 .body("localTime", equalTo("2026-11-29T07:00:00"))
+                 .body("link.up", equalTo(false))

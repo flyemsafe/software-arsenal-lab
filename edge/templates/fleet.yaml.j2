@@ -1,0 +1,33 @@
+apiVersion: flightctl.io/v1beta1
+kind: Fleet
+metadata:
+  name: {{ fleets[role] }}
+  labels:
+    # The image tag the canary last ran healthy; Hold fleet pins the canary back to it.
+    last-good: "{{ os_good }}"
+spec:
+  selector:
+    matchLabels:
+      fleet: {{ fleets[role] }}
+  template:
+    metadata:
+      labels:
+        fleet: {{ fleets[role] }}
+    spec:
+      os:
+        image: {{ os_repo }}:{{ os_good }}
+{% if role == 'field' %}
+  # One wave across the field, at most one kit down per site: Site A's kits take turns while
+  # Site B's kit updates alongside them.
+  rolloutPolicy:
+    deviceSelection:
+      strategy: BatchSequence
+      sequence:
+        - selector:
+            matchLabels:
+              fleet: {{ fleets[role] }}
+    successThreshold: "100%"
+    disruptionBudget:
+      groupBy: ["site"]
+      maxUnavailable: 1
+{% endif %}

@@ -1,0 +1,38 @@
+# Defaults. The Argo CD Applications pass the lab's hosts (registry.host, gitlab.host,
+# cluster.subdomain) in helm.valuesObject and pick values/values-<env>.yaml; see fleet-readiness/argocd/.
+environment: dev
+namespace: fleet-readiness-dev
+# Build namespace whose "pipeline" service account restarts the dev deployment.
+buildNamespace: fleet-readiness-build
+
+registry:
+  host: ""
+  organization: fleet
+
+gitlab:
+  host: ""
+  group: fleet
+
+cluster:
+  subdomain: ""
+
+image:
+  name: fleet-readiness
+  tag: latest
+
+replicas: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# Sample database. The demo seeds fictional data on every start, so the credentials below
+# protect nothing of value. Swap this for an ExternalSecret before you store anything real.
+database:
+  name: readiness
+  user: readiness
+  password: readiness

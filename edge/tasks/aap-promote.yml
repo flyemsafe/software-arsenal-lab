@@ -1,0 +1,70 @@
+# Launch the workflow "<aap_prefix> - Promote patch" as the operator persona with new_tag, then
+# approve its approval node as the approver persona, both through the controller API. With
+# approve_in_ui true it waits instead for the approver to approve in the browser (a capture run).
+# Inputs: promote_tag, ctl (controller API base URL), operator_headers, approver_headers, stamp_format.
+# Runs on localhost. Leaves the facts promote_workflow_job, promote_launched and promote_approved
+# (UTC time stamps).
+- name: The Promote patch workflow
+  ansible.builtin.uri:
+    url: "{{ ctl }}/workflow_job_templates/?name={{ (aap_prefix + ' - Promote patch') | urlencode }}"
+    headers: "{{ operator_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: promote_template
+  failed_when: promote_template.json.count != 1
+  no_log: true
+
+- name: Launch it with new_tag {{ promote_tag }} as the operator
+  ansible.builtin.uri:
+    url: "{{ ctl }}/workflow_job_templates/{{ promote_template.json.results[0].id }}/launch/"
+    method: POST
+    headers: "{{ operator_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+    body_format: json
+    body: {extra_vars: {new_tag: "{{ promote_tag }}"}}
+    status_code: 201
+  register: promote_launch
+  no_log: true
+
+- name: Note the launch
+  ansible.builtin.set_fact:
+    promote_workflow_job: "{{ promote_launch.json.workflow_job }}"
+    promote_launched: "{{ now(utc=true).strftime(stamp_format) }}"
+
+# The approval node's job exists once the workflow reaches the node.
+- name: The approval waits for a decision
+  ansible.builtin.uri:
+    url: "{{ ctl }}/workflow_jobs/{{ promote_workflow_job }}/workflow_nodes/?identifier=approve"
+    headers: "{{ approver_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: approval_node
+  until: approval_node.json.results | length == 1 and approval_node.json.results[0].job is not none
+  retries: 60
+  delay: 5
+  no_log: true
+
+- name: Approve it as the approver
+  ansible.builtin.uri:
+    url: "{{ ctl }}/workflow_approvals/{{ approval_node.json.results[0].job }}/approve/"
+    method: POST
+    headers: "{{ approver_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+    status_code: 204
+  when: not approve_in_ui | default(false) | bool
+  no_log: true
+
+- name: Approved in the browser
+  ansible.builtin.uri:
+    url: "{{ ctl }}/workflow_approvals/{{ approval_node.json.results[0].job }}/"
+    headers: "{{ approver_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: approval
+  until: approval.json.status != 'pending'
+  retries: 360
+  delay: 5
+  failed_when: approval.json.status != 'successful'
+  when: approve_in_ui | default(false) | bool
+  no_log: true
+
+- name: Note the approval
+  ansible.builtin.set_fact:
+    promote_approved: "{{ now(utc=true).strftime(stamp_format) }}"

@@ -1,0 +1,59 @@
+# Granite 3.3 8B Instruct on the AI lab's L40S, served by Red Hat AI Inference Server through llm-d
+# behind the lab's MaaS gateway (same pattern as the workshop's own model). US-made model for defense demos.
+apiVersion: serving.kserve.io/v1alpha1
+kind: LLMInferenceService
+metadata:
+  name: granite-3-3-8b-instruct
+  namespace: llm
+  annotations:
+    alpha.maas.opendatahub.io/tiers: '["free", "premium", "enterprise"]'
+    openshift.io/display-name: Granite 3.3 8B Instruct
+  labels:
+    opendatahub.io/dashboard: "true"
+    opendatahub.io/genai-asset: "true"
+spec:
+  model:
+    name: granite-3-3-8b-instruct
+    uri: oci://quay.io/redhat-ai-services/modelcar-catalog:granite-3.3-8b-instruct
+  replicas: 0  # parked: the GPU serves gpt-oss-20b (gpt-oss-20b.yaml); set 1 and park that one to switch back
+  router:
+    gateway:
+      refs:
+        - name: maas-default-gateway
+          namespace: openshift-ingress
+    route: {}
+  template:
+    containers:
+      - name: main
+        image: registry.redhat.io/rhaiis/vllm-cuda-rhel9:3.2.5
+        command: ["python", "-m", "vllm.entrypoints.openai.api_server"]
+        args:
+          - --served-model-name={{.Name}}
+          - --model=/mnt/models
+          - --enable-ssl-refresh
+          - --ssl-certfile=/var/run/kserve/tls/tls.crt
+          - --ssl-keyfile=/var/run/kserve/tls/tls.key
+          - --enable-auto-tool-choice
+          - --tool-call-parser=granite
+          - --gpu-memory-utilization=0.95
+          - --max-model-len=32768
+        ports:
+          - containerPort: 8000
+            name: http
+            protocol: TCP
+        livenessProbe:
+          httpGet: {path: /health, port: 8000, scheme: HTTPS}
+        readinessProbe:
+          httpGet: {path: /health, port: 8000, scheme: HTTPS}
+        resources:
+          limits: {cpu: "6", memory: 48Gi, nvidia.com/gpu: "1"}
+          requests: {cpu: "4", memory: 32Gi, nvidia.com/gpu: "1"}
+        volumeMounts:
+          - {mountPath: /dev/shm, name: shm}
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+    tolerations:
+      - {effect: NoSchedule, key: nvidia.com/gpu, operator: Equal, value: l40-gpu}
+    volumes:
+      - name: shm
+        emptyDir: {medium: Memory, sizeLimit: 2Gi}

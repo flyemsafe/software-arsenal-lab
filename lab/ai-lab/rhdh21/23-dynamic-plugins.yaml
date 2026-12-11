@@ -1,0 +1,88 @@
+# Plugins on top of the 2.1 defaults, including the Intelligent Assistant pair the disabled flavour would add. Supported plugins resolve by ref:// from the catalog index;
+# community and Developer Preview plugins come from ghcr.io built for Backstage 1.54.9 (Developer Hub 2.1).
+# GitLab 7.0.1 has no 1.54.9 build yet; the 1.49.4 build ships new-frontend-system extensions.
+# Each ghcr.io package names its plugin directory after '!': without it the installer asks the registry for
+# the image's plugin list on every start, before it looks at the cache, and fails behind the egress firewall.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rhdh21-dynamic-plugins
+  namespace: rhdh21
+data:
+  dynamic-plugins.yaml: |
+    includes:
+      - dynamic-plugins.default.yaml
+    plugins:
+      # The Quickstart drawer covers a third of the window in every capture.
+      - package: ref://red-hat-developer-hub-backstage-plugin-quickstart
+        disabled: true
+      # app.extensions must be identical in every plugin that sets it, so the TechDocs addons default
+      # and the AI Catalog share one list.
+      - package: ref://backstage-plugin-techdocs-module-addons-contrib
+        disabled: false
+        pluginConfig: &app-extensions
+          app:
+            extensions:
+              - addon:techdocs/expandable-navigation: false
+              - addon:techdocs/report-issue
+              - addon:techdocs/text-size: false
+              - addon:techdocs/light-box: false
+              - page:ai-catalog/ai-catalog: {}
+              - entity-card:ai-catalog/ai-asset-details: {}
+              - entity-card:ai-catalog/agent-instructions: {}
+              - entity-card:ai-catalog/usage: {}
+      - package: ref://red-hat-developer-hub-backstage-plugin-intelligent-assistant
+        disabled: false
+        pluginConfig:
+          dynamicPlugins:
+            frontend:
+              red-hat-developer-hub.backstage-plugin-intelligent-assistant:
+                translationResources:
+                  - { importName: lightspeedTranslations, module: Alpha, ref: intelligentAssistantTranslationRef }
+                dynamicRoutes:
+                  - { path: /intelligent-assistant, importName: LightspeedPage, module: Legacy }
+                mountPoints:
+                  - { mountPoint: application/listener, importName: LightspeedFAB, module: Legacy }
+                  - { mountPoint: application/provider, importName: LightspeedDrawerProvider, module: Legacy }
+                  - { mountPoint: application/internal/drawer-state, importName: LightspeedDrawerStateExposer, module: Legacy, config: { id: intelligent-assistant } }
+                  - { mountPoint: application/internal/drawer-content, importName: LightspeedChatContainer, module: Legacy, config: { id: intelligent-assistant, priority: 100 } }
+      - package: ref://red-hat-developer-hub-backstage-plugin-intelligent-assistant-backend
+        disabled: false
+      - package: ref://backstage-plugin-auth-backend-module-guest-provider
+        disabled: false
+      - package: ref://backstage-plugin-catalog-backend-module-gitlab
+        disabled: false
+      - package: ref://red-hat-developer-hub-backstage-plugin-scorecard
+        disabled: false
+      - package: ref://red-hat-developer-hub-backstage-plugin-scorecard-backend
+        disabled: false
+      - package: ref://red-hat-developer-hub-backstage-plugin-scorecard-backend-module-sonarqube
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/immobiliarelabs-backstage-plugin-gitlab:bs_1.49.4__7.0.1!immobiliarelabs-backstage-plugin-gitlab
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/immobiliarelabs-backstage-plugin-gitlab-backend:bs_1.49.4__7.0.1!immobiliarelabs-backstage-plugin-gitlab-backend
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/backstage-community-plugin-sonarqube:bs_1.54.9__1.3.0!backstage-community-plugin-sonarqube
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/backstage-community-plugin-sonarqube-backend:bs_1.54.9__1.3.0!backstage-community-plugin-sonarqube-backend
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/backstage-plugin-mcp-actions-backend:bs_1.54.9__0.2.1!backstage-plugin-mcp-actions-backend
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/red-hat-developer-hub-backstage-plugin-software-catalog-mcp-extras:bs_1.54.9__0.2.5!red-hat-developer-hub-backstage-plugin-software-catalog-mcp-extras
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/red-hat-developer-hub-backstage-plugin-techdocs-mcp-extras:bs_1.54.9__0.2.6!red-hat-developer-hub-backstage-plugin-techdocs-mcp-extras
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/red-hat-developer-hub-backstage-plugin-scaffolder-mcp-extras:bs_1.54.9__0.4.4!red-hat-developer-hub-backstage-plugin-scaffolder-mcp-extras
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/red-hat-developer-hub-backstage-plugin-ai-catalog:bs_1.54.9__1.2.3!red-hat-developer-hub-backstage-plugin-ai-catalog
+        disabled: false
+        pluginConfig: *app-extensions
+      # Kind processors: AiResource (skill, rule), the agent type, and AiModelServerAPI.
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/backstage-plugin-catalog-backend-module-ai-model:bs_1.54.9__0.1.3!backstage-plugin-catalog-backend-module-ai-model
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/red-hat-developer-hub-backstage-plugin-catalog-backend-module-ai-resource-agent:bs_1.54.9__1.0.0!red-hat-developer-hub-backstage-plugin-catalog-backend-module-ai-resource-agent
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/red-hat-developer-hub-backstage-plugin-catalog-backend-module-ai-model-server:bs_1.54.9__0.4.0!red-hat-developer-hub-backstage-plugin-catalog-backend-module-ai-model-server
+        disabled: false
+      - package: oci://ghcr.io/redhat-developer/rhdh-plugin-export-overlays/red-hat-developer-hub-backstage-plugin-catalog-backend-module-ai-resource-extensions:bs_1.54.9__0.6.0!red-hat-developer-hub-backstage-plugin-catalog-backend-module-ai-resource-extensions
+        disabled: false

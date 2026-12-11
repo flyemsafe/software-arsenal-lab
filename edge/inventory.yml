@@ -1,0 +1,23 @@
+# Every VM is reached over SSH through `virtctl port-forward --stdio`, which rides the cluster API,
+# so the laptop needs only its kubeconfig, never a route to the VM network.
+all:
+  vars:
+    ansible_user: edge-admin
+    ansible_ssh_private_key_file: "{{ edge_ssh_key }}"
+    ansible_ssh_common_args: >-
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+      -o ProxyCommand="virtctl --kubeconfig {{ kubeconfig }} port-forward --stdio=true vmi/{{ inventory_hostname }}.{{ edge_namespace }} 22"
+  children:
+    servers:
+      hosts:
+        rhem: {}
+        aap: {}
+    kits:
+      hosts:
+        # Four kits at three sites, numbered as the guided demo numbers them: Site A holds kit-01 and
+        # kit-02, which update one at a time so the site never goes dark; Site B holds kit-03, whose
+        # link drops mid-rollout; the hub holds kit-04, the canary.
+        kit-01: {site: site-a, fleet: unit-field}
+        kit-02: {site: site-a, fleet: unit-field}
+        kit-03: {site: site-b, fleet: unit-field}
+        kit-04: {site: hub, fleet: unit-canary}

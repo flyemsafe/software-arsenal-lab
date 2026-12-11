@@ -1,0 +1,101 @@
+# AI assets for the AI Catalog (Developer Hub 2.1, Developer Preview), plus the groups they and fleet-readiness name. Mounted into the backend as a file location.
+# Shapes follow redhat-developer/rhdh-plugins workspaces/ai-integrations/examples.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rhdh21-ai-assets
+  namespace: rhdh21
+data:
+  ai-assets.yaml: |
+    apiVersion: backstage.io/v1alpha1
+    kind: Group
+    metadata:
+      name: platform-engineering
+      title: Platform Engineering
+    spec:
+      type: team
+      children: []
+    ---
+    apiVersion: backstage.io/v1alpha1
+    kind: Group
+    metadata:
+      name: devteam1
+      title: Fleet Readiness dev team
+      description: Owns fleet-readiness (owner named in its catalog-info.yaml on the Advanced App Platform lab GitLab).
+    spec:
+      type: team
+      children: []
+    ---
+    apiVersion: backstage.io/v1alpha1
+    kind: AiModelServerAPI
+    metadata:
+      name: openshift-ai-maas
+      title: OpenShift AI Models-as-a-Service
+      description: gpt-oss-20b served by Red Hat AI Inference Server on this cluster's GPU, behind the OpenShift AI MaaS gateway with per-tier tokens and rate limits.
+      tags: [ai, ai-model, openshift-ai, gpt-oss]
+    spec:
+      type: ai-model-server
+      lifecycle: production
+      owner: platform-engineering
+      serverType: openai-v1
+      serverUrl: http://maas-default-gateway-openshift-default.openshift-ingress.svc.cluster.local/llm/gpt-oss-20b/v1
+      models:
+        discoverable: true
+        available: [gpt-oss-20b]
+        default: gpt-oss-20b
+    ---
+    apiVersion: backstage.io/v1alpha1
+    kind: API
+    metadata:
+      name: developer-hub-mcp
+      title: Developer Hub MCP server
+      description: Catalog, Scaffolder, TechDocs and Scorecard tools for AI assistants, run as the signed-in user through the permission framework.
+      tags: [mcp, ai]
+      annotations:
+        backstage.io/source-location: url:https://github.com/backstage/backstage/tree/master/plugins/mcp-actions-backend
+    spec:
+      type: mcp-server
+      lifecycle: production
+      owner: platform-engineering
+      definition: |
+        Streamable HTTP MCP endpoint. Clients authenticate with a Developer Hub token; tools come from
+        backend.actions.pluginSources (catalog, scorecard, software-catalog-mcp-extras, scaffolder-mcp-extras,
+        techdocs-mcp-extras).
+      remotes:
+        - type: streamable-http
+          url: http://backstage-developer-hub.rhdh21.svc.cluster.local/api/mcp-actions/v1
+    ---
+    apiVersion: backstage.io/v1alpha1
+    kind: AiResource
+    metadata:
+      name: fleet-readiness-review-skill
+      title: Fleet readiness code review
+      description: Review rules for fleet-readiness changes, covering the readiness API contract, the SonarQube quality gate, and the deploy checklist.
+      tags: [skill, code-review]
+      annotations:
+        backstage.io/source-location: url:https://gitlab-gitlab.{{ apps_domain }}/fleet/fleet-readiness
+        rhdh.io/ai-asset-category: skill
+    spec:
+      type: skill
+      lifecycle: production
+      owner: platform-engineering
+      scope: product
+    ---
+    apiVersion: backstage.io/v1alpha1
+    kind: AiResource
+    metadata:
+      name: readiness-triage-agent
+      title: Readiness triage agent
+      description: Answers "is this tail mission ready?" from fleet-readiness, then files a GitLab issue when a part is short.
+      tags: [agent, fleet-readiness]
+    spec:
+      type: agent
+      lifecycle: experimental
+      owner: platform-engineering
+      scope: team
+      instructions: >-
+        You triage aircraft readiness questions. Look up the tail in fleet-readiness, report status and
+        blocking parts, and open a GitLab issue on fleet/fleet-readiness when a part shortage blocks readiness.
+      modelSettings:
+        temperature: 0.2
+        maxTokens: 1024

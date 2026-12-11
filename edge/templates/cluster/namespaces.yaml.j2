@@ -1,0 +1,46 @@
+{% for ns in [edge_namespace, airgap_namespace] %}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ ns }}
+  labels:
+    app.kubernetes.io/part-of: edge-lab
+---
+# Kits and the disk importer pull images without credentials. Only the image pusher can write.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: anonymous-image-pull
+  namespace: {{ ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-puller
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:unauthenticated
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:authenticated
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: image-pusher
+  namespace: {{ ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:image-builder
+subjects:
+  - kind: ServiceAccount
+    name: image-pusher
+    namespace: {{ edge_namespace }}
+---
+{% endfor %}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: image-pusher
+  namespace: {{ edge_namespace }}

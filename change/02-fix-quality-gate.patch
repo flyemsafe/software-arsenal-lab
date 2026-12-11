@@ -1,0 +1,128 @@
+From 0fccc64a8499b939141ac5e86f2d8e0e2305b909 Mon Sep 17 00:00:00 2001
+From: Fleet Readiness developer <dev@example.com>
+Date: Sun, 6 Dec 2026 04:49:28 +0000
+Subject: [PATCH 2/2] Fix SonarQube findings in controlled exchange candidates
+
+- Use constructor injection instead of field injection (java:S6813)
+- Log with org.jboss.logging.Logger instead of System.out (java:S106)
+- Replace the empty catch block (java:S108): a needBy that is not a date now returns 400
+---
+ .../readiness/ControlledExchangeResource.java | 47 ++++++++++++-------
+ .../ControlledExchangeResourceTest.java       |  7 +++
+ 2 files changed, 36 insertions(+), 18 deletions(-)
+
+diff --git a/src/main/java/com/example/readiness/ControlledExchangeResource.java b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+index f08abf3..020b506 100644
+--- a/src/main/java/com/example/readiness/ControlledExchangeResource.java
++++ b/src/main/java/com/example/readiness/ControlledExchangeResource.java
+@@ -1,6 +1,7 @@
+ package com.example.readiness;
+ 
+ import java.time.LocalDate;
++import java.time.format.DateTimeParseException;
+ import java.util.Comparator;
+ import java.util.EnumSet;
+ import java.util.List;
+@@ -8,6 +9,8 @@ import java.util.Map;
+ import java.util.Set;
+ import java.util.stream.Collectors;
+ 
++import org.jboss.logging.Logger;
++
+ import com.example.readiness.model.Aircraft;
+ import com.example.readiness.model.AircraftStatus;
+ import com.example.readiness.model.InstalledComponent;
+@@ -17,7 +20,7 @@ import com.example.readiness.repository.AircraftRepository;
+ import com.example.readiness.repository.InstalledComponentRepository;
+ import com.example.readiness.repository.WorkOrderRepository;
+ 
+-import jakarta.inject.Inject;
++import jakarta.ws.rs.BadRequestException;
+ import jakarta.ws.rs.GET;
+ import jakarta.ws.rs.Path;
+ import jakarta.ws.rs.Produces;
+@@ -37,17 +40,20 @@ public class ControlledExchangeResource {
+     static final Set<AircraftStatus> DONOR_STATUSES =
+             EnumSet.of(AircraftStatus.NMCS, AircraftStatus.NMCM, AircraftStatus.PMC);
+ 
+-    @Inject
+-    WorkOrderRepository workOrders;
+-
+-    @Inject
+-    AircraftRepository aircraft;
++    private static final Logger LOG = Logger.getLogger(ControlledExchangeResource.class);
+ 
+-    @Inject
+-    InstalledComponentRepository components;
++    private final WorkOrderRepository workOrders;
++    private final AircraftRepository aircraft;
++    private final InstalledComponentRepository components;
++    private final AppClock clock;
+ 
+-    @Inject
+-    AppClock clock;
++    public ControlledExchangeResource(WorkOrderRepository workOrders, AircraftRepository aircraft,
++            InstalledComponentRepository components, AppClock clock) {
++        this.workOrders = workOrders;
++        this.aircraft = aircraft;
++        this.components = components;
++        this.clock = clock;
++    }
+ 
+     public record Donor(String tailNumber, AircraftStatus status, String serialNumber) {
+     }
+@@ -59,15 +65,9 @@ public class ControlledExchangeResource {
+     @GET
+     @Path("/candidates")
+     public List<Need> candidates(@QueryParam("needBy") String needBy) {
+-        LocalDate date = clock.now().toLocalDate().plusDays(1);
+-        try {
+-            date = LocalDate.parse(needBy);
+-        } catch (Exception e) {
+-        }
+-
+-        System.out.println("Controlled exchange candidates, need by " + date);
++        LocalDate cutoff = needByDate(needBy);
++        LOG.debugf("Controlled exchange candidates, need by %s", cutoff);
+ 
+-        LocalDate cutoff = date;
+         Map<String, AircraftStatus> status = aircraft.listAll().stream()
+                 .collect(Collectors.toMap(Aircraft::getTailNumber, Aircraft::getStatus));
+ 
+@@ -84,6 +84,17 @@ public class ControlledExchangeResource {
+                 .toList();
+     }
+ 
++    private LocalDate needByDate(String needBy) {
++        if (needBy == null || needBy.isBlank()) {
++            return clock.now().toLocalDate().plusDays(1);
++        }
++        try {
++            return LocalDate.parse(needBy);
++        } catch (DateTimeParseException e) {
++            throw new BadRequestException("needBy must be a date, like 2026-11-30.", e);
++        }
++    }
++
+     private List<Donor> donorsFor(WorkOrder need, Map<String, AircraftStatus> status) {
+         return components.listByPartNumber(need.getPartNumber()).stream()
+                 .filter(InstalledComponent::isServiceable)
+diff --git a/src/test/java/com/example/readiness/ControlledExchangeResourceTest.java b/src/test/java/com/example/readiness/ControlledExchangeResourceTest.java
+index bb63080..9f1df1e 100644
+--- a/src/test/java/com/example/readiness/ControlledExchangeResourceTest.java
++++ b/src/test/java/com/example/readiness/ControlledExchangeResourceTest.java
+@@ -85,4 +85,11 @@ class ControlledExchangeResourceTest {
+                 .then().statusCode(200)
+                 .body("tailNumber", contains("NX-104", "NX-107", "NX-111"));
+     }
++
++    @Test
++    void rejectsANeedByThatIsNotADate() {
++        given().queryParam("needBy", "tomorrow")
++                .when().get(CANDIDATES)
++                .then().statusCode(400);
++    }
+ }
+-- 
+2.43.0
+

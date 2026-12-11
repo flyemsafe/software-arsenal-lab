@@ -1,0 +1,39 @@
+# Give back what the lab drew before it retires: unregister both server VMs, so their RHEL and
+# Device Edge entitlements return to the account, then delete the edge namespaces (only the objects
+# these playbooks made; the lab itself is never touched). Run with -e confirm=<edge namespace>.
+- name: Confirm
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: confirm names the edge namespace
+      ansible.builtin.assert:
+        that: confirm | default('') == edge_namespace
+        fail_msg: Run with -e confirm={{ edge_namespace }}.
+
+- name: Unregister the servers
+  hosts: servers
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Unregister
+      ansible.builtin.command: subscription-manager unregister
+      register: unregister
+      changed_when: unregister.rc == 0
+      failed_when: unregister.rc != 0 and 'not registered' not in unregister.stderr + unregister.stdout
+
+- name: Delete the edge namespaces
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: Delete
+      ansible.builtin.command: oc delete namespace {{ edge_namespace }} {{ airgap_namespace }} --ignore-not-found --wait=false
+
+    - name: What is left to do by hand
+      ansible.builtin.debug:
+        msg:
+          - Delete the AAP manifest's subscription allocation if it was made for this lab (console.redhat.com > Subscriptions > Manifests).
+          - Delete {{ edge_state_dir }} when no other run needs it (SSH key, tokens, generated passwords).

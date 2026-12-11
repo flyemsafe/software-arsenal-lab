@@ -1,0 +1,372 @@
+# Rehearse the demo's two beats end to end and time them, driving only the controller API as the
+# operator and approver personas and reading Edge Manager as the read-only watch account. It never
+# logs in to a kit. The timings land in <edge_state_dir>/rehearsal-<UTC time>.yml.
+#   beat 1: Promote patch with os_bad; the canary rolls back and Edge Manager's field fleet is held
+#   beat 2: Promote patch with os_new; the canary, then the field kits, then every kit on os_new
+# Beat 2 cuts link_site's link when the field rollout starts and restores it once the other field
+# kits are UpToDate; skip that with -e cut_link=false. -e approve_in_ui=true leaves both approvals
+# to the approver persona in the browser, for a screen capture run. It starts only from the opening state that
+# 85-reset.yml leaves (every kit UpToDate on os_good, field fleet not held) and waits for it.
+- name: Rehearse the demo beats
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  vars:
+    cut_link: true
+    stamp_format: "%Y-%m-%dT%H:%M:%SZ"
+    ctl: https://{{ aap_host }}/api/controller/v2
+    em: https://{{ rhem_host }}/api/v1
+    operator_headers:
+      Authorization: Bearer {{ edge_tokens.rehearse_operator }}
+      Accept: application/json
+    approver_headers:
+      Authorization: Bearer {{ edge_tokens.rehearse_approver }}
+      Accept: application/json
+    watch_headers:
+      Authorization: Bearer {{ edge_tokens.em_watch }}
+      Accept: application/json
+    # The kits by role, from the inventory.
+    kit_vars: "{{ groups['kits'] | map('extract', hostvars) | list }}"
+    canary_kits: "{{ kit_vars | selectattr('fleet', 'eq', fleets.canary) | map(attribute='inventory_hostname') | list }}"
+    field_kits: "{{ kit_vars | selectattr('fleet', 'eq', fleets.field) | map(attribute='inventory_hostname') | list }}"
+    link_kits: "{{ kit_vars | selectattr('fleet', 'eq', fleets.field) | selectattr('site', 'eq', link_site) | map(attribute='inventory_hostname') | list }}"
+    other_field_kits: "{{ field_kits | difference(link_kits) }}"
+    # What Edge Manager says about each kit, from the last read of its device list: the release it
+    # runs, the release it is told to run, whether it is UpToDate, and why it is Updating.
+    kit_state: "{{ kit_state_json | from_json }}"
+    kit_state_json: >-
+      {% set out = {} %}
+      {% for d in devices.json['items'] | selectattr('metadata.labels.alias', 'defined') %}
+      {% set _ = out.update({d.metadata.labels.alias: {
+           'running': d.status.os.image | regex_replace('^.*:', ''),
+           'desired': d.spec.os.image | default('') | regex_replace('^.*:', ''),
+           'uptodate': d.status.updated.status == 'UpToDate',
+           'reasons': d.status.conditions | selectattr('type', 'eq', 'Updating') | map(attribute='reason') | list}}) %}
+      {% endfor %}
+      {{ out | to_json }}
+  tasks:
+    - name: Inputs
+      ansible.builtin.assert:
+        that:
+          - edge_user_password | default('') | length > 0
+          - canary_kits | length == 1
+          - link_kits | length > 0
+          - cut_link | bool in [true, false]
+        fail_msg: >-
+          edge_user_password comes from the secrets file; the inventory needs one canary kit and a
+          field kit at link_site.
+
+    - name: Timings so far
+      ansible.builtin.set_fact:
+        run_stamp: "{{ now(utc=true).strftime('%Y%m%dT%H%M%SZ') }}"
+        marks: {}
+        seconds: {}
+        link_is_down: false
+
+    - name: Token for the operator
+      ansible.builtin.include_tasks: ../tasks/aap-token.yml
+      vars:
+        token_key: rehearse_operator
+        token_user: "{{ aap_users.operator }}"
+        token_password: "{{ edge_user_password }}"
+        token_scope: write
+
+    - name: Token for the approver
+      ansible.builtin.include_tasks: ../tasks/aap-token.yml
+      vars:
+        token_key: rehearse_approver
+        token_user: "{{ aap_users.approver }}"
+        token_password: "{{ edge_user_password }}"
+        token_scope: write
+
+    - name: The two beats
+      block:
+        # The opening state: a reset leaves kits rolling back to os_good, which takes a few minutes.
+        - name: Every kit UpToDate on {{ os_good }}, the field fleet not held
+          ansible.builtin.uri:
+            url: "{{ em }}/devices"
+            headers: "{{ watch_headers }}"
+            ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+          register: devices
+          until: >-
+            groups['kits'] | map('extract', kit_state) | selectattr('uptodate') | selectattr('running', 'eq', os_good)
+            | selectattr('desired', 'eq', os_good) | list | length == groups['kits'] | length
+          retries: 120
+          delay: 10
+          no_log: true
+
+        - name: The field fleet before the beats
+          ansible.builtin.uri:
+            url: "{{ em }}/fleets/{{ fleets.field }}"
+            headers: "{{ watch_headers }}"
+            ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+          register: field_fleet
+          no_log: true
+
+        - name: Not held
+          ansible.builtin.assert:
+            that: "'promotion' not in field_fleet.json.metadata.labels | default({})"
+            fail_msg: The field fleet is held; run 85-reset.yml first.
+
+        # Beat 1: the bad release.
+        - name: Hold fleet jobs so far
+          ansible.builtin.uri:
+            url: "{{ ctl }}/jobs/?name={{ (aap_prefix + ' - Hold fleet') | urlencode }}&order_by=-id&page_size=1"
+            headers: "{{ operator_headers }}"
+            ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+          register: holds_before
+          no_log: true
+
+        - name: Promote patch with {{ os_bad }}
+          ansible.builtin.include_tasks: ../tasks/aap-promote.yml
+          vars:
+            promote_tag: "{{ os_bad }}"
+
+        - name: Beat 1 approved
+          ansible.builtin.set_fact:
+            marks: "{{ marks | combine({'bad_launched': promote_launched, 'bad_approved': promote_approved}) }}"
+            bad_workflow_job: "{{ promote_workflow_job }}"
+
+        - name: The canary is told to run {{ os_bad }}
+          ansible.builtin.uri:
+            url: "{{ em }}/devices"
+            headers: "{{ watch_headers }}"
+            ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+          register: devices
+          until: kit_state[canary_kits[0]].desired == os_bad
+          retries: 120
+          delay: 5
+          no_log: true
+
+        # Edge Manager raises no alert for a rollback: the device's Updating condition shows
+        # RollingBack, then Error, and Hold fleet pins the canary back to os_good, so the device
+        # may already be told os_good again and running it by the time it is read.
+        - name: The canary rolled back
+          ansible.builtin.uri:
+            url: "{{ em }}/devices"
+            headers: "{{ watch_headers }}"
+            ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+          register: devices
+          until: >-
+            (kit_state[canary_kits[0]].desired == os_bad
+             and kit_state[canary_kits[0]].reasons | intersect(['RollingBack', 'Error']) | length > 0)
+            or (kit_state[canary_kits[0]].desired == os_good and kit_state[canary_kits[0]].running == os_good
+                and kit_state[canary_kits[0]].uptodate)
+          # About 10 minutes in a clean take: pull, stage, two boots of the bad release (each fails the
+          # 90 second health check), then the fallback boot.
+          retries: 600
+          delay: 2
+          no_log: true
+
+        - name: Rollback seen
+          ansible.builtin.set_fact:
+            marks: "{{ marks | combine({'rolled_back': now(utc=true).strftime(stamp_format)}) }}"
+
+        - name: Hold fleet, launched by Event-Driven Ansible, finishes
+          ansible.builtin.uri:
+            url: >-
+              {{ ctl }}/jobs/?name={{ (aap_prefix + ' - Hold fleet') | urlencode }}&id__gt={{
+              holds_before.json.results[0].id | default(0) }}&order_by=id&page_size=1
+            headers: "{{ operator_headers }}"
+            ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+          register: hold_job
+          until: >-
+            hold_job.json.results | length == 1
+            and hold_job.json.results[0].status in ['successful', 'failed', 'error', 'canceled']
+          retries: 90
+          delay: 5
+          no_log: true
+
+        - name: Hold fleet succeeded
+          ansible.builtin.assert:
+            that: hold_job.json.results[0].status == 'successful'
+            fail_msg: The Hold fleet job ended {{ hold_job.json.results[0].status }}.
+
+        - name: The field fleet is labelled promotion=hold
+          ansible.builtin.uri:
+            url: "{{ em }}/fleets/{{ fleets.field }}"
+            headers: "{{ watch_headers }}"
+            ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+          register: field_fleet
+          until: field_fleet.json.metadata.labels.promotion | default('') == 'hold'
+          retries: 30
+          delay: 2
+          no_log: true
+
+        - name: Hold seen
+          ansible.builtin.set_fact:
+            marks: "{{ marks | combine({'held': now(utc=true).strftime(stamp_format)}) }}"
+
+        # The canary node fails on a rollback, which stops the workflow before the field fleet.
+        - name: The bad workflow ends
+          ansible.builtin.uri:
+            url: "{{ ctl }}/workflow_jobs/{{ bad_workflow_job }}/"
+            headers: "{{ operator_headers }}"
+            ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+          register: bad_workflow
+          until: bad_workflow.json.status in ['successful', 'failed', 'error', 'canceled']
+          retries: 60
+          delay: 5
+          no_log: true
+
+        - name: It failed at the canary
+          ansible.builtin.assert:
+            that: bad_workflow.json.status == 'failed'
+            fail_msg: The workflow for {{ os_bad }} ended {{ bad_workflow.json.status }}, not failed.
+
+        - name: Beat 1 timings
+          ansible.builtin.set_fact:
+            seconds: >-
+              {{ seconds | combine({
+                'release_to_rollback': (marks.rolled_back | to_datetime(stamp_format) - marks.bad_approved | to_datetime(stamp_format)).total_seconds() | int,
+                'rollback_to_hold': (marks.held | to_datetime(stamp_format) - marks.rolled_back | to_datetime(stamp_format)).total_seconds() | int}) }}
+
+        # Beat 2: the fixed release.
+        - name: Promote patch with {{ os_new }}
+          ansible.builtin.include_tasks: ../tasks/aap-promote.yml
+          vars:
+            promote_tag: "{{ os_new }}"
+
+        - name: Beat 2 approved
+          ansible.builtin.set_fact:
+            marks: "{{ marks | combine({'new_launched': promote_launched, 'new_approved': promote_approved}) }}"
+            new_workflow_job: "{{ promote_workflow_job }}"
+
+        - name: The canary UpToDate on {{ os_new }}
+          ansible.builtin.uri:
+            url: "{{ em }}/devices"
+            headers: "{{ watch_headers }}"
+            ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+          register: devices
+          until: >-
+            kit_state[canary_kits[0]].uptodate and kit_state[canary_kits[0]].running == os_new
+            and kit_state[canary_kits[0]].desired == os_new
+          retries: 180
+          delay: 5
+          no_log: true
+
+        - name: Canary UpToDate
+          ansible.builtin.set_fact:
+            marks: "{{ marks | combine({'canary_uptodate': now(utc=true).strftime(stamp_format)}) }}"
+
+        - name: Field rollout and the forward link
+          when: cut_link | bool
+          block:
+            - name: A field kit is told to run {{ os_new }}
+              ansible.builtin.uri:
+                url: "{{ em }}/devices"
+                headers: "{{ watch_headers }}"
+                ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+              register: devices
+              until: field_kits | map('extract', kit_state) | selectattr('desired', 'eq', os_new) | list | length > 0
+              retries: 180
+              delay: 2
+              no_log: true
+
+            - name: Link down for {{ link_site }}
+              ansible.builtin.command: ansible-playbook playbooks/81-link.yml -e link=down
+              args:
+                chdir: "{{ playbook_dir }}/.."
+              environment:
+                KUBECONFIG: "{{ kubeconfig }}"
+              changed_when: true
+
+            - name: Link is down
+              ansible.builtin.set_fact:
+                link_is_down: true
+                marks: "{{ marks | combine({'link_down': now(utc=true).strftime(stamp_format)}) }}"
+
+            - name: The other field kits UpToDate on {{ os_new }}
+              ansible.builtin.uri:
+                url: "{{ em }}/devices"
+                headers: "{{ watch_headers }}"
+                ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+              register: devices
+              until: >-
+                other_field_kits | map('extract', kit_state) | selectattr('uptodate')
+                | selectattr('running', 'eq', os_new) | list | length == other_field_kits | length
+              retries: 180
+              delay: 5
+              no_log: true
+
+            - name: Link up for {{ link_site }}
+              ansible.builtin.command: ansible-playbook playbooks/81-link.yml -e link=up
+              args:
+                chdir: "{{ playbook_dir }}/.."
+              environment:
+                KUBECONFIG: "{{ kubeconfig }}"
+              changed_when: true
+
+            - name: Link is up
+              ansible.builtin.set_fact:
+                link_is_down: false
+                marks: "{{ marks | combine({'link_up': now(utc=true).strftime(stamp_format)}) }}"
+
+        - name: Every kit UpToDate on {{ os_new }}
+          ansible.builtin.uri:
+            url: "{{ em }}/devices"
+            headers: "{{ watch_headers }}"
+            ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+          register: devices
+          until: >-
+            groups['kits'] | map('extract', kit_state) | selectattr('uptodate') | selectattr('running', 'eq', os_new)
+            | list | length == groups['kits'] | length
+          retries: 180
+          delay: 5
+          no_log: true
+
+        - name: All four UpToDate
+          ansible.builtin.set_fact:
+            marks: "{{ marks | combine({'all_uptodate': now(utc=true).strftime(stamp_format)}) }}"
+
+        - name: The fixed workflow ends
+          ansible.builtin.uri:
+            url: "{{ ctl }}/workflow_jobs/{{ new_workflow_job }}/"
+            headers: "{{ operator_headers }}"
+            ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+          register: new_workflow
+          until: new_workflow.json.status in ['successful', 'failed', 'error', 'canceled']
+          retries: 60
+          delay: 5
+          no_log: true
+
+        - name: It succeeded
+          ansible.builtin.assert:
+            that: new_workflow.json.status == 'successful'
+            fail_msg: The workflow for {{ os_new }} ended {{ new_workflow.json.status }}.
+
+        - name: Beat 2 timings
+          ansible.builtin.set_fact:
+            seconds: >-
+              {{ seconds | combine({
+                'approval_to_canary_uptodate': (marks.canary_uptodate | to_datetime(stamp_format) - marks.new_approved | to_datetime(stamp_format)).total_seconds() | int,
+                'approval_to_all_four': (marks.all_uptodate | to_datetime(stamp_format) - marks.new_approved | to_datetime(stamp_format)).total_seconds() | int}) }}
+
+        - name: Link-up to caught-up
+          ansible.builtin.set_fact:
+            seconds: >-
+              {{ seconds | combine({'link_up_to_caught_up': (marks.all_uptodate | to_datetime(stamp_format) - marks.link_up | to_datetime(stamp_format)).total_seconds() | int}) }}
+          when: cut_link | bool
+
+      always:
+        # A rerun starts from the opening state, so the link must not stay cut after a failure.
+        - name: Link restored after a failure
+          ansible.builtin.command: ansible-playbook playbooks/81-link.yml -e link=up
+          args:
+            chdir: "{{ playbook_dir }}/.."
+          environment:
+            KUBECONFIG: "{{ kubeconfig }}"
+          when: link_is_down | bool
+          changed_when: true
+
+        - name: Record of this rehearsal
+          ansible.builtin.copy:
+            dest: "{{ edge_state_dir }}/rehearsal-{{ run_stamp }}.yml"
+            mode: "0600"
+            content: "{{ {'bad_tag': os_bad, 'new_tag': os_new, 'cut_link': cut_link | bool, 'utc': marks, 'seconds': seconds} | to_nice_yaml }}"
+
+    - name: Timings
+      ansible.builtin.debug:
+        msg: "{{ seconds }}"

@@ -1,0 +1,201 @@
+# Read-only checks of the whole lab against what the repo says it should be. Every check asserts,
+# so one mismatch fails the run and `bin/lab verify` exits non-zero. Nothing here changes the lab
+# (the registry login and the local copy that proves a signature touch only scratch state on rhem).
+# The release to expect defaults to os_good; check another with -e expect_tag=1.2.1.
+- name: Each kit runs the expected image
+  hosts: kits
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Image the kit booted
+      ansible.builtin.command: bootc status --format json
+      register: bootc
+      changed_when: false
+
+    - name: OS identity the kit reports
+      ansible.builtin.command: grep -E '^(IMAGE_ID|IMAGE_VERSION)=' /etc/os-release
+      register: os_release
+      changed_when: false
+
+    - name: Keep the booted image for the Edge Manager comparison
+      ansible.builtin.set_fact:
+        booted: "{{ (bootc.stdout | from_json).status.booted.image }}"
+
+    # The version label carries the app release, so it must equal the tag.
+    - name: The booted image is {{ os_repo }}:{{ expect_tag | default(os_good) }}
+      ansible.builtin.assert:
+        that:
+          - booted.image.image == os_repo + ':' + (expect_tag | default(os_good))
+          - booted.version == expect_tag | default(os_good)
+          - "'IMAGE_ID=' + os_name in os_release.stdout_lines"
+          - "'IMAGE_VERSION=' + (expect_tag | default(os_good)) in os_release.stdout_lines"
+        fail_msg: >-
+          {{ inventory_hostname }} boots {{ booted.image.image }} (version {{ booted.version }}),
+          os-release says {{ os_release.stdout_lines | join(' ') }}.
+        success_msg: "{{ inventory_hostname }} boots {{ expect_tag | default(os_good) }} at {{ booted.imageDigest }}"
+
+- name: Edge Manager agrees with the kits
+  hosts: rhem
+  gather_facts: false
+  tasks:
+    - name: Devices as Edge Manager sees them
+      ansible.builtin.command: flightctl get devices -o json
+      register: devices
+      changed_when: false
+
+    - name: Devices by alias
+      ansible.builtin.set_fact:
+        by_alias: "{{ dict(listed | map(attribute='metadata.labels.alias') | zip(listed)) }}"
+      vars:
+        listed: "{{ (devices.stdout | from_json)['items'] | selectattr('metadata.labels.alias', 'defined') | list }}"
+
+    - name: Every kit is enrolled, Online, and on the image and digest it reports
+      ansible.builtin.assert:
+        that:
+          - item in by_alias
+          - by_alias[item].status.summary.status == 'Online'
+          - by_alias[item].status.os.image == hostvars[item].booted.image.image
+          - by_alias[item].status.os.imageDigest == hostvars[item].booted.imageDigest
+        fail_msg: >-
+          {{ item }} is not enrolled, not Online, or Edge Manager's image and digest differ from the
+          kit's.
+      loop: "{{ groups['kits'] }}"
+
+    - name: Every kit's site and fleet labels match the inventory
+      ansible.builtin.assert:
+        that:
+          - by_alias[item].metadata.labels.site == hostvars[item].site
+          - by_alias[item].metadata.labels.fleet == hostvars[item].fleet
+        fail_msg: "{{ item }} carries labels that differ from inventory.yml."
+      loop: "{{ groups['kits'] }}"
+
+- name: The personas see one organization
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  tasks:
+    - name: Saved tokens
+      ansible.builtin.include_vars:
+        file: "{{ edge_tokens_file }}"
+        name: edge_tokens
+      no_log: true
+
+    - name: Organizations each persona sees in Edge Manager
+      ansible.builtin.uri:
+        url: https://{{ rhem_host }}/api/v1/organizations
+        headers:
+          Authorization: Bearer {{ edge_tokens[item] }}
+          Accept: application/json
+        ca_path: "{{ edge_state_dir }}/rhem-ca.pem"
+      loop: [em_watch, em_automation]
+      register: orgs
+      no_log: true
+
+    # Reduced to counts and names first, so a result never echoes the request or its token.
+    - name: What each persona sees
+      ansible.builtin.set_fact:
+        seen: >-
+          {{ orgs.results | map(attribute='item') | zip(orgs.results | map(attribute='json.items'))
+             | map('list') | list }}
+      no_log: true
+
+    - name: Exactly one organization, named {{ aap_org }}
+      ansible.builtin.assert:
+        that:
+          - item[1] | length == 1
+          - item[1][0].spec.displayName == aap_org
+        fail_msg: "The token {{ item[0] }} does not see exactly one organization named {{ aap_org }}."
+        quiet: true
+      loop: "{{ seen }}"
+      loop_control:
+        label: "{{ item[0] }}"
+
+    - name: Push credential for the internal registry
+      ansible.builtin.command: oc create token image-pusher -n {{ edge_namespace }} --duration=1h
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: pusher_token
+      changed_when: false
+      no_log: true
+
+- name: Signatures
+  hosts: rhem
+  become: true
+  gather_facts: false
+  vars:
+    negative_policy: /var/tmp/edge-verify-negative-policy.json
+  tasks:
+    - name: Log in to the internal registry
+      ansible.builtin.command: podman login -u image-pusher --password-stdin {{ internal_registry }}
+      args:
+        stdin: "{{ hostvars['localhost']['pusher_token']['stdout'] }}"
+      changed_when: false
+      no_log: true
+
+    - name: Tags in the OS repository
+      ansible.builtin.command: skopeo list-tags docker://{{ os_repo }}
+      register: listed
+      changed_when: false
+
+    # Signatures are stored as tags named sha256-<digest>.sig beside the images.
+    - name: OS tags, without the signature attachments
+      ansible.builtin.set_fact:
+        os_tags: "{{ (listed.stdout | from_json).Tags | reject('match', '.*\\.sig$') | list }}"
+
+    - name: The expected release is published
+      ansible.builtin.assert:
+        that: (expect_tag | default(os_good)) in os_tags
+        fail_msg: "{{ os_repo }}:{{ expect_tag | default(os_good) }} is not in the registry."
+
+    # A copy under the policy fails unless the registry holds a signature from the lab key for
+    # that exact digest.
+    - name: Every OS tag passes the signature policy
+      ansible.builtin.command: >-
+        skopeo --policy {{ os_signing_dir }}/verify-policy.json copy
+        docker://{{ os_repo }}:{{ item }} containers-storage:{{ os_repo }}:{{ item }}
+      loop: "{{ os_tags }}"
+      changed_when: false
+
+    # The PostgreSQL mirror is copied without signatures, so a policy that demands the lab key for
+    # it must refuse. If it does not, the checks above cannot fail either.
+    - name: Negative control
+      block:
+        - name: Unsigned reference exists
+          ansible.builtin.command: skopeo inspect --raw docker://{{ db_repo }}:16
+          changed_when: false
+
+        - name: Policy that demands the lab key for the unsigned reference
+          ansible.builtin.copy:
+            dest: "{{ negative_policy }}"
+            mode: "0644"
+            content: >-
+              {{ {'default': [{'type': 'reject'}],
+                  'transports': {'docker': {db_repo: [{'type': 'sigstoreSigned',
+                                                       'keyPath': os_signing_key + '.pub',
+                                                       'signedIdentity': {'type': 'matchRepository'}}]}}}
+                 | to_nice_json }}
+          changed_when: false
+
+        - name: Copy of the unsigned reference under that policy
+          ansible.builtin.command: >-
+            skopeo --policy {{ negative_policy }} copy
+            docker://{{ db_repo }}:16 containers-storage:{{ db_repo }}:16
+          register: negative
+          changed_when: false
+          failed_when: false
+
+        - name: The policy refused it for lack of a signature
+          ansible.builtin.assert:
+            that:
+              - negative.rc != 0
+              - "'signature' in negative.stderr"
+            fail_msg: The signature policy accepted an unsigned image, or failed for another reason.
+            success_msg: The unsigned reference was refused, so the signature checks can fail.
+      always:
+        - name: Negative policy removed
+          ansible.builtin.file:
+            path: "{{ negative_policy }}"
+            state: absent
+          changed_when: false

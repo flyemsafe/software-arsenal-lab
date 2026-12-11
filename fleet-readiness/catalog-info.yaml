@@ -1,0 +1,77 @@
+# Developer Hub entities for Fleet Readiness on this lab. bin/deploy-fleet-readiness.py fills the
+# {{ name }} placeholders from the cluster and pushes this file as catalog-info.yaml at the root of
+# fleet/fleet-readiness, where the lab's GitLab discovery provider reads it (every 5 minutes).
+apiVersion: backstage.io/v1alpha1
+kind: System
+metadata:
+  name: fleet-readiness
+  title: Aircraft Status Board
+  description: Aviation maintenance status board and its secured supply chain. Sample; all data is fictional.
+spec:
+  owner: group:default/devteam1
+---
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: fleet-readiness
+  title: Aircraft Status Board
+  description: >-
+    The app an aviation maintenance company runs on its unit server: aircraft status, work
+    orders, installed components and problem reports. Sample app; all data is fictional.
+  annotations:
+    backstage.io/techdocs-ref: dir:.
+    backstage.io/kubernetes-id: fleet-readiness
+    backstage.io/kubernetes-label-selector: app.kubernetes.io/name=fleet-readiness
+    janus-idp.io/tekton: fleet-readiness
+    argocd/app-selector: app.kubernetes.io/instance=fleet-readiness
+    gitlab.com/project-slug: fleet/fleet-readiness
+    quay.io/repository-slug: fleet/fleet-readiness
+    sonarqube.org/project-key: fleet-readiness
+  tags:
+    - quarkus
+    - java
+    - sustainment
+  links:
+    - url: https://devspaces.{{ cluster_subdomain }}/#https://{{ gitlab_host }}/fleet/fleet-readiness
+      title: Open in Dev Spaces
+      icon: catalog
+      type: devspaces
+spec:
+  type: service
+  lifecycle: production
+  owner: group:default/devteam1
+  system: fleet-readiness
+  providesApis:
+    - fleet-readiness-api
+  dependsOn:
+    - resource:fleet-readiness-db
+---
+apiVersion: backstage.io/v1alpha1
+kind: API
+metadata:
+  name: fleet-readiness-api
+  title: Aircraft Status Board API
+  description: >-
+    REST API for aircraft mission capable status, maintenance work orders, the serial-numbered
+    components installed on each aircraft, and problem reports.
+spec:
+  type: openapi
+  lifecycle: production
+  owner: group:default/devteam1
+  system: fleet-readiness
+  definition:
+    $text: ./openapi.yaml
+---
+apiVersion: backstage.io/v1alpha1
+kind: Resource
+metadata:
+  name: fleet-readiness-db
+  title: Aircraft Status Board database
+  description: PostgreSQL database holding aircraft, work orders, installed components and problem reports. Reseeded with fictional data on every start.
+  tags:
+    - postgresql
+spec:
+  type: database
+  lifecycle: production
+  owner: group:default/devteam1
+  system: fleet-readiness

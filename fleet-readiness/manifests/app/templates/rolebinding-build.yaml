@@ -1,0 +1,17 @@
+{{- if .Values.rolloutRestartBinding }}
+# The push pipeline runs as the "pipeline" service account in the build namespace and ends with
+# "oc rollout restart deployment/fleet-readiness" in this namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: fleet-readiness-build-rollout
+  namespace: {{ .Values.namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: edit
+subjects:
+  - kind: ServiceAccount
+    name: pipeline
+    namespace: {{ .Values.buildNamespace }}
+{{- end }}

@@ -1,0 +1,137 @@
+# Back to the opening state for another take: both fleets on os_good, the last good release, no
+# hold, Site B's link up, and every kit back on os_good with Canary watch running. A kit on any other release moves to os_good through Edge Manager like
+# any other update.
+- name: Forward site link up
+  import_playbook: 81-link.yml
+  vars:
+    link: up
+
+# Moving a canary that failed the last take back to os_good changes its update state, which Canary
+# watch would read as another failure and hold the field fleet again. It is off until the kits are
+# back.
+- name: Canary watch off for the reset
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  tasks:
+    - name: Canary watch activation
+      ansible.builtin.include_tasks: ../tasks/eda-activation.yml
+      vars:
+        activation_action: disable
+
+- name: Fleets back to the opening state
+  hosts: rhem
+  gather_facts: false
+  vars:
+    fleet_dir: /var/tmp/edge-fleets
+  tasks:
+    - name: Fleet definitions
+      ansible.builtin.template:
+        src: ../templates/fleet.yaml.j2
+        dest: "{{ fleet_dir }}/{{ fleets[item] }}.yaml"
+        mode: "0600"
+      vars:
+        role: "{{ item }}"
+      loop: [canary, field]
+
+    - name: Replace both fleets
+      ansible.builtin.command: flightctl apply -f {{ fleet_dir }}/{{ fleets[item] }}.yaml
+      loop: [canary, field]
+
+# The registry digest of each release the next take promotes, to compare with what the kits cached.
+- name: Release digests in the registry
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: Digest of each release tag
+      ansible.builtin.command: >-
+        oc get istag {{ os_name }}:{{ item }} -n {{ edge_namespace }} -o jsonpath={.image.metadata.name}
+      register: release_istag
+      changed_when: false
+      loop: ["{{ os_bad }}", "{{ os_new }}"]
+
+    - name: Keep them for the kits
+      ansible.builtin.set_fact:
+        release_digests: "{{ dict(release_istag.results | map(attribute='item') | zip(release_istag.results | map(attribute='stdout'))) }}"
+
+# The Edge Manager 1.4.1 agent remembers, in memory, a release it failed: told that release again it
+# logs "New spec version received" and does nothing. A restart clears it, so a kit that rolled back
+# in the last take takes the bad release again in the next.
+- name: Kits forget the last take
+  hosts: kits
+  gather_facts: false
+  become: true
+  tasks:
+    # A kit on another release reboots into os_good while this polls, and Ansible never retries an
+    # unreachable host. So: poll until it is back or drops off to reboot, wait for it to answer
+    # again, then poll for real.
+    - name: On {{ os_good }}, or rebooting into it
+      # bootc can print "Waiting for sysroot lock..." before its JSON, or nothing mid-update, so the kit
+      # reduces it to "<release> clean|staged" and a bad read is just another retry.
+      ansible.builtin.shell: >-
+        bootc status --format json 2>/dev/null | python3 -c 'import json,sys; t=sys.stdin.read();
+        s=json.loads(t[t.index("{"):])["status"];
+        print(s["booted"]["image"]["image"]["image"].rsplit(":",1)[-1], "staged" if s.get("staged") else "clean")'
+      register: bootc_first
+      changed_when: false
+      failed_when: false
+      ignore_unreachable: true
+      until: bootc_first.stdout | default('') == os_good + ' clean'
+      retries: 60
+      delay: 10
+
+    - name: Kit answers after its reboot
+      ansible.builtin.wait_for_connection:
+        timeout: 900
+
+    - name: Back on {{ os_good }}, nothing staged
+      ansible.builtin.shell: >-
+        bootc status --format json 2>/dev/null | python3 -c 'import json,sys; t=sys.stdin.read();
+        s=json.loads(t[t.index("{"):])["status"];
+        print(s["booted"]["image"]["image"]["image"].rsplit(":",1)[-1], "staged" if s.get("staged") else "clean")'
+      register: bootc
+      changed_when: false
+      failed_when: false
+      until: bootc.stdout == os_good + ' clean'
+      retries: 60
+      delay: 10
+
+    - name: The kit is on {{ os_good }} with nothing staged
+      ansible.builtin.assert:
+        that: bootc.stdout == os_good + ' clean'
+        fail_msg: "{{ inventory_hostname }} reports '{{ bootc.stdout }}'"
+
+    # The agent pulls a release into the kit's podman storage and bootc installs it from there, and a
+    # tag already in storage is not pulled again. After 40-images.yml rebuilds a tag (os_rebuild), a kit
+    # that ran the old build would install it again, so a copy whose digest the registry no longer has
+    # is dropped. Copies that match stay, so a take's download times stay comparable.
+    - name: No stale copy of a rebuilt release
+      ansible.builtin.shell: |
+        have=$(podman image inspect --format '{{ '{{' }}.Digest{{ '}}' }}' {{ os_repo }}:{{ item.key }} 2>/dev/null) || exit 0
+        [ "$have" = "{{ item.value }}" ] && exit 0
+        podman rmi {{ os_repo }}:{{ item.key }} >/dev/null && echo "dropped $have"
+      register: stale_release
+      changed_when: "'dropped' in stale_release.stdout"
+      loop: "{{ hostvars['localhost'].release_digests | dict2items }}"
+
+    - name: Restart the Edge Manager agent
+      ansible.builtin.systemd_service:
+        name: flightctl-agent
+        state: restarted
+
+- name: Canary watch on again
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - "{{ edge_facts_file }}"
+  tasks:
+    - name: Canary watch activation
+      ansible.builtin.include_tasks: ../tasks/eda-activation.yml
+      vars:
+        activation_action: enable

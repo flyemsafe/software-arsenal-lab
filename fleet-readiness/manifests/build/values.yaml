@@ -1,0 +1,33 @@
+# Defaults. The Argo CD Application passes the lab's hosts (gitlab.host, registry.host,
+# cluster_subdomain, sonarqube.dashboardUrl) in helm.valuesObject; see fleet-readiness/argocd/build.yaml.
+namespace: fleet-readiness-build
+devNamespace: fleet-readiness-dev
+# Deployment the push pipeline restarts after it pushes a new :latest image.
+devDeployment: fleet-readiness
+
+gitlab:
+  host: ""
+  group: fleet
+  sourceRepo: fleet-readiness
+  manifestsRepo: fleet-readiness-manifests
+  # Vault key holding the GitLab webhook token (the lab's own secured app's key; it is only an
+  # HMAC shared between GitLab and the EventListener).
+  webhookVaultKey: secrets/fleet-readiness/webhook-secret
+
+registry:
+  host: ""
+  organization: fleet
+
+image:
+  name: fleet-readiness
+
+cluster_subdomain: ""
+
+sonarqube:
+  host: "http://sonarqube.sonarqube.svc:9000"
+  dashboardUrl: ""
+  projectKey: fleet-readiness
+
+mavenMirror:
+  enforce: false
+  profile: ""

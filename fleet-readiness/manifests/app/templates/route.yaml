@@ -1,0 +1,19 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: fleet-readiness
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: fleet-readiness
+    app.kubernetes.io/name: fleet-readiness
+    backstage.io/kubernetes-id: fleet-readiness
+    app.kubernetes.io/part-of: fleet-readiness-{{ .Values.environment }}
+spec:
+  to:
+    kind: Service
+    name: fleet-readiness
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

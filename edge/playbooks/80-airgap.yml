@@ -1,0 +1,116 @@
+# The air gap beat in the image mode story: carry the fixed release of Fleet Readiness OS and its
+# signature across as one archive, load both into a second registry repository (standing in for the
+# disconnected site's registry), check the signature there against the trusted public key, and
+# show that the digest did not change on the way.
+- name: Push credential for the internal registry
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: Short-lived token for the image pusher
+      ansible.builtin.command: oc create token image-pusher -n {{ edge_namespace }} --duration=1h
+      register: pusher_token
+      changed_when: false
+      no_log: true
+
+- name: Archive, carry, load, verify
+  hosts: rhem
+  become: true
+  vars:
+    low: /var/tmp/airgap-low/{{ os_name }}-{{ os_new }}
+    high: /var/tmp/airgap-high/{{ os_name }}-{{ os_new }}
+    archive: /var/tmp/airgap-low/{{ os_name }}-{{ os_new }}.tar
+    source_ref: "{{ os_repo }}:{{ os_new }}"
+    target_repo: "{{ internal_registry }}/{{ airgap_namespace }}/{{ os_name }}"
+    target_ref: "{{ target_repo }}:{{ os_new }}"
+    high_policy: /var/tmp/airgap-high/policy.json
+  tasks:
+    - name: Log in to the internal registry
+      ansible.builtin.command: podman login -u image-pusher --password-stdin {{ internal_registry }}
+      args:
+        stdin: "{{ hostvars['localhost']['pusher_token']['stdout'] }}"
+      changed_when: false
+      no_log: true
+
+    - name: Digest of the release being carried
+      ansible.builtin.command: skopeo inspect --format {% raw %}'{{.Digest}}'{% endraw %} docker://{{ source_ref }}
+      register: source_digest
+      changed_when: false
+
+    # A sigstore attachment is an artifact tagged sha256-<image digest>.sig in the image's repository.
+    - name: Signature's tag
+      ansible.builtin.set_fact:
+        sig_tag: "{{ source_digest.stdout | replace(':', '-') }}.sig"
+
+    - name: Nothing left from an earlier carry
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: [/var/tmp/airgap-low, /var/tmp/airgap-high]
+
+    - name: Carry directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0700"
+      loop: ["{{ low }}", "{{ high }}"]
+
+    # An OCI layout cannot hold signatures as signatures, so the image goes in without them and
+    # the signature artifact goes in beside it under its own tag.
+    - name: Image into an OCI layout
+      ansible.builtin.command: >-
+        skopeo copy --preserve-digests --remove-signatures
+        docker://{{ source_ref }} oci:{{ low }}:{{ os_new }}
+
+    - name: Its signature into the same layout
+      ansible.builtin.command: >-
+        skopeo copy --preserve-digests
+        docker://{{ os_repo }}:{{ sig_tag }} oci:{{ low }}:{{ sig_tag }}
+
+    - name: One archive to carry across
+      ansible.builtin.command: tar -C {{ low }} -cf {{ archive }} .
+
+    - name: Unpacked on the disconnected side
+      ansible.builtin.command: tar -C {{ high }} -xf {{ archive }}
+
+    - name: Image into the disconnected site's registry
+      ansible.builtin.command: >-
+        skopeo copy --preserve-digests oci:{{ high }}:{{ os_new }} docker://{{ target_ref }}
+
+    - name: Its signature beside it
+      ansible.builtin.command: >-
+        skopeo copy --preserve-digests oci:{{ high }}:{{ sig_tag }} docker://{{ target_repo }}:{{ sig_tag }}
+
+    # The disconnected site trusts one public key. The signature names the repository it was made
+    # for, so the policy maps this site's repository back to it.
+    - name: Disconnected site's policy
+      ansible.builtin.copy:
+        dest: "{{ high_policy }}"
+        mode: "0644"
+        content: >-
+          {{ {'default': [{'type': 'reject'}],
+              'transports': {'docker': {target_repo: [{'type': 'sigstoreSigned',
+                                                       'keyPath': os_signing_key + '.pub',
+                                                       'signedIdentity': {'type': 'remapIdentity',
+                                                                          'prefix': target_repo,
+                                                                          'signedPrefix': os_repo}}]}}}
+             | to_nice_json }}
+
+    - name: Signature checks out against the trusted key
+      ansible.builtin.command: >-
+        skopeo --policy {{ high_policy }} copy
+        docker://{{ target_ref }} containers-storage:{{ target_ref }}
+      changed_when: false
+
+    - name: Digest on the disconnected side
+      ansible.builtin.command: skopeo inspect --format {% raw %}'{{.Digest}}'{% endraw %} docker://{{ target_ref }}
+      register: target_digest
+      changed_when: false
+
+    - name: Same digest on both sides
+      ansible.builtin.assert:
+        that: source_digest.stdout == target_digest.stdout
+        success_msg: "{{ os_name }} {{ os_new }} arrived unchanged and signed: {{ source_digest.stdout }}"
+        fail_msg: Digests differ; the archive changed the image.

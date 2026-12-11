@@ -1,0 +1,121 @@
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: fleet-readiness-push
+  namespace: {{ .Values.namespace }}
+spec:
+  params:
+    - name: git-revision
+      type: string
+  workspaces:
+    - name: source
+    - name: basic-auth
+    - name: dockerconfig
+    - name: sonar-credentials
+    - name: maven-cache
+    - name: maven-settings
+      optional: true
+  tasks:
+    - name: clone-source
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: git-clone
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: URL
+          value: "https://{{ .Values.gitlab.host }}/{{ .Values.gitlab.group }}/{{ .Values.gitlab.sourceRepo }}.git"
+        - name: REVISION
+          value: $(params.git-revision)
+        - name: SSL_VERIFY
+          value: "false"
+      workspaces:
+        - name: output
+          workspace: source
+        - name: basic-auth
+          workspace: basic-auth
+    - name: maven-build
+      runAfter:
+        - clone-source
+      taskRef:
+        name: maven-build-secured
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+        - name: maven-settings
+          workspace: maven-settings
+    - name: spec-tests
+      runAfter:
+        - maven-build
+      taskRef:
+        name: spec-tests-secured
+      workspaces:
+        - name: source
+          workspace: source
+        - name: maven-cache
+          workspace: maven-cache
+        - name: maven-settings
+          workspace: maven-settings
+    - name: sonar-scan
+      runAfter:
+        - spec-tests
+      taskRef:
+        name: sonar-scan-secured
+      params:
+        - name: SONAR_HOST_URL
+          value: "{{ .Values.sonarqube.host }}"
+        - name: SONAR_DASHBOARD_URL
+          value: "{{ .Values.sonarqube.dashboardUrl }}"
+        - name: SONAR_PROJECT_KEY
+          value: "{{ .Values.sonarqube.projectKey }}"
+      workspaces:
+        - name: source
+          workspace: source
+        - name: sonar-credentials
+          workspace: sonar-credentials
+        - name: maven-cache
+          workspace: maven-cache
+        - name: maven-settings
+          workspace: maven-settings
+    - name: build-and-push
+      runAfter:
+        - sonar-scan
+      taskRef:
+        resolver: cluster
+        params:
+          - name: kind
+            value: task
+          - name: name
+            value: buildah
+          - name: namespace
+            value: openshift-pipelines
+      params:
+        - name: IMAGE
+          value: "{{ .Values.registry.host }}/{{ .Values.registry.organization }}/{{ .Values.image.name }}:latest"
+        - name: DOCKERFILE
+          value: Containerfile
+        - name: TLSVERIFY
+          value: "false"
+        - name: STORAGE_DRIVER
+          value: vfs
+      workspaces:
+        - name: source
+          workspace: source
+        - name: dockerconfig
+          workspace: dockerconfig
+    - name: rollout-restart
+      runAfter:
+        - build-and-push
+      taskRef:
+        name: rollout-restart-secured
+      params:
+        - name: DEPLOYMENT
+          value: "{{ .Values.devDeployment }}"
+        - name: NAMESPACE
+          value: "{{ .Values.devNamespace }}"

@@ -1,0 +1,8 @@
+# Wraps the qcow2 from bootc-image-builder as a container disk that OpenShift Virtualization imports.
+# Owner 107 (qemu) and mode 0440, as RHEM 1.4 builds it.
+FROM registry.access.redhat.com/ubi9/ubi-minimal AS builder
+COPY --chown=107:107 qcow2/disk.qcow2 /disk/
+RUN chmod 0440 /disk/*
+
+FROM scratch
+COPY --from=builder /disk/* /disk/

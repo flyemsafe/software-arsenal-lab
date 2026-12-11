@@ -1,0 +1,10 @@
+namespace: depot
+name: edge
+version: 1.0.0
+readme: README.md
+authors:
+  - software-arsenal-lab
+description: Event source that watches Red Hat Edge Manager devices for a failed update.
+license:
+  - Apache-2.0
+build_ignore: []

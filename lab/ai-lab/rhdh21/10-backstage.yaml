@@ -1,0 +1,81 @@
+# Developer Hub 2.1 instance on the AI lab. Config maps and secrets come from the files next to this one.
+# The intelligent-assistant flavour is turned off and rebuilt here: the operator owns the flavour's
+# lightspeed-stack.yaml and a deployment patch cannot replace an existing volume, only add new ones.
+# Sidecar image and settings match the 2.1.0 flavour (rhdh-flavour-intelligent-assistant-config).
+apiVersion: rhdh.redhat.com/v1alpha5
+kind: Backstage
+metadata:
+  name: developer-hub
+  namespace: rhdh21
+spec:
+  flavours:
+    - name: intelligent-assistant
+      enabled: false
+  application:
+    route:
+      enabled: true
+    appConfig:
+      configMaps:
+        - name: rhdh21-app-config
+    dynamicPluginsConfigMapName: rhdh21-dynamic-plugins
+    extraEnvs:
+      secrets:
+        - name: gitlab-token
+          containers: [backstage-backend]
+        - name: sonarqube-secret
+          containers: [backstage-backend]
+        - name: rhdh21-mcp
+          containers: [backstage-backend]
+    extraFiles:
+      configMaps:
+        - name: rhdh21-ai-assets
+          key: ai-assets.yaml
+          mountPath: /opt/app-root/src/catalog
+  deployment:
+    patch:
+      spec:
+        # Old pod first, then the new one: the plugin cache below is a ReadWriteOnce volume. (The operator merges
+        # this patch, so type Recreate cannot clear its rollingUpdate block; maxSurge 0 gives the same order.)
+        strategy: { type: RollingUpdate, rollingUpdate: { maxSurge: 0, maxUnavailable: 1 } }
+        template:
+          spec:
+            containers:
+              - name: lightspeed-core
+                image: registry.redhat.io/lightspeed-core/lightspeed-stack-rhel9@sha256:e695a122b107ac3e6ffd3ce2ae8dd0f86a1f29e404ea291f77bb68d3b89426d7
+                securityContext:
+                  allowPrivilegeEscalation: false
+                  runAsNonRoot: true
+                  readOnlyRootFilesystem: true
+                  capabilities: { drop: [ALL] }
+                  seccompProfile: { type: RuntimeDefault }
+                ports:
+                  - { containerPort: 8080, name: lcs-backend, protocol: TCP }
+                resources:
+                  requests: { cpu: 100m, memory: 512Mi }
+                  limits: { cpu: "1", memory: 2Gi }
+                args: ["--synthesized-config-output", "/tmp/.generated/run.yaml"]
+                env:
+                  - { name: HF_HOME, value: /tmp/hf_cache }
+                  - { name: KV_STORE_PATH, value: /tmp/kvstore.db }
+                  - { name: SQL_STORE_PATH, value: /tmp/sql_store.db }
+                  - { name: SQLITE_STORE_DIR, value: /tmp/llama-stack-files }
+                  - { name: OTEL_SDK_DISABLED, value: "true" }
+                  - { name: TIKTOKEN_CACHE_DIR, value: /var/cache/tiktoken }
+                envFrom:
+                  - secretRef: { name: rhdh21-llm }
+                volumeMounts:
+                  - { name: lightspeed-data, mountPath: /tmp }
+                  - { name: tiktoken-cache, mountPath: /var/cache/tiktoken }
+                  - { name: rhdh21-lightspeed-stack, mountPath: /app-root/lightspeed-stack.yaml, subPath: lightspeed-stack.yaml }
+                  - { name: rhdh21-rhdh-profile, mountPath: /app-root/rhdh-profile.py, subPath: rhdh-profile.py }
+            volumes:
+              - { name: lightspeed-data, emptyDir: {} }
+              # Tokenizer cache (11-plugin-cache.yaml), so the sidecar starts behind the egress firewall.
+              - { name: tiktoken-cache, persistentVolumeClaim: { claimName: rhdh21-tiktoken-cache } }
+              - { name: rhdh21-lightspeed-stack, configMap: { name: rhdh21-lightspeed-stack } }
+              - { name: rhdh21-rhdh-profile, configMap: { name: rhdh21-rhdh-profile } }
+              # Dynamic plugins cache (11-plugin-cache.yaml): the installer skips plugins already on this volume,
+              # so a restart behind the egress firewall needs no registry. Only a plugin change pulls again.
+              - $patch: replace
+                name: dynamic-plugins-root
+                persistentVolumeClaim: { claimName: rhdh21-dynamic-plugins-root }

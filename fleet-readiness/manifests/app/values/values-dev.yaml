@@ -1,0 +1,18 @@
+environment: dev
+namespace: fleet-readiness-dev
+
+image:
+  tag: latest
+
+replicas: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# Lets the build namespace's push pipeline run "oc rollout restart" here.
+rolloutRestartBinding: true

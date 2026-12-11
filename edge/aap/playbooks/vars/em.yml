@@ -1,0 +1,7 @@
+# The Edge Manager credential (credential type "Edge Manager", made by edge/playbooks/70-eda.yml)
+# injects EM_URL, EM_TOKEN and EM_CA_FILE into the job.
+em_url: "{{ lookup('ansible.builtin.env', 'EM_URL') }}"
+em_ca: "{{ lookup('ansible.builtin.env', 'EM_CA_FILE') }}"
+em_headers:
+  Authorization: "Bearer {{ lookup('ansible.builtin.env', 'EM_TOKEN') }}"
+  Accept: application/json

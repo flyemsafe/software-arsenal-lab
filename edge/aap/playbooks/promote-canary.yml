@@ -1,0 +1,67 @@
+# Workflow node "Promote (canary)" in "Edge - Promote patch": records the canary's current image as
+# last good, moves the canary fleet to new_tag, and waits for every canary device to run it. Fails
+# when a canary device rolls back, which stops the workflow before the field fleet.
+- name: Edge - Promote canary
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/em.yml
+  vars:
+    current_tag: "{{ canary.json.spec.template.spec.os.image | regex_replace('^.*:', '') }}"
+  tasks:
+    - name: Inputs
+      ansible.builtin.assert:
+        that:
+          - new_tag is defined
+          - canary_fleet is defined
+
+    - name: Read the canary fleet
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ canary_fleet }}"
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+      register: canary
+
+    - name: Move {{ canary_fleet }} to {{ new_tag }}
+      when: current_tag != new_tag
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ canary_fleet }}"
+        method: PUT
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+        body_format: json
+        body: >-
+          {{ canary.json | dict2items | rejectattr('key', 'eq', 'status') | items2dict
+             | combine({'metadata': {'labels': {'last-good': current_tag}},
+                        'spec': {'template': {'spec': {'os': {'image': repo + ':' + new_tag}}}}}, recursive=true) }}
+      vars:
+        repo: "{{ canary.json.spec.template.spec.os.image | regex_replace(':[^:/]+$', '') }}"
+      changed_when: true
+
+    - name: Canary devices on {{ new_tag }}, or one rolled back
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/devices?labelSelector=fleet%3D{{ canary_fleet }}"
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+      register: devices
+      until: done or update_failed
+      retries: 90
+      delay: 10
+      vars:
+        devs: "{{ devices.json['items'] | default([]) }}"
+        done: >-
+          {{ devs | length > 0 and
+             devs | selectattr('status.updated.status', 'eq', 'UpToDate')
+                   | selectattr('status.os.image', 'match', '.*:' + new_tag + '$') | list | length == devs | length }}
+        update_failed: >-
+          {{ devs | selectattr('spec.os.image', 'defined') | selectattr('spec.os.image', 'match', '.*:' + new_tag + '$')
+             | map(attribute='status.conditions', default=[]) | flatten
+             | selectattr('type', 'eq', 'Updating') | selectattr('reason', 'in', ['RollingBack', 'Error']) | list | length > 0 }}
+
+    - name: Every canary device runs {{ new_tag }}
+      ansible.builtin.assert:
+        that: >-
+          devices.json['items'] | selectattr('status.updated.status', 'eq', 'UpToDate')
+          | selectattr('status.os.image', 'match', '.*:' + new_tag + '$') | list | length == devices.json['items'] | length
+        fail_msg: A canary device rejected {{ new_tag }}; the field fleet is not touched.

@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fleet-readiness
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: fleet-readiness
+    app.kubernetes.io/name: fleet-readiness
+    backstage.io/kubernetes-id: fleet-readiness
+    app.kubernetes.io/part-of: fleet-readiness-{{ .Values.environment }}
+    app.openshift.io/runtime: quarkus
+  annotations:
+    app.openshift.io/vcs-uri: "https://{{ .Values.gitlab.host }}/{{ .Values.gitlab.group }}/fleet-readiness"
+    app.openshift.io/connects-to: '[{"apiVersion":"apps/v1","kind":"Deployment","name":"fleet-readiness-db"}]'
+spec:
+  {{- if not .Values.hpa }}
+  replicas: {{ .Values.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: fleet-readiness
+  template:
+    metadata:
+      labels:
+        app: fleet-readiness
+        app.kubernetes.io/name: fleet-readiness
+        backstage.io/kubernetes-id: fleet-readiness
+        app.kubernetes.io/part-of: fleet-readiness-{{ .Values.environment }}
+        app.openshift.io/runtime: quarkus
+    spec:
+      containers:
+        - name: fleet-readiness
+          image: "{{ .Values.registry.host }}/{{ .Values.registry.organization }}/{{ .Values.image.name }}:{{ .Values.image.tag }}"
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          env:
+            - name: POSTGRESQL_USER
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-readiness-db
+                  key: database-user
+            - name: POSTGRESQL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-readiness-db
+                  key: database-password
+            - name: POSTGRESQL_DATABASE
+              valueFrom:
+                secretKeyRef:
+                  name: fleet-readiness-db
+                  key: database-name
+            - name: POSTGRESQL_HOST
+              value: fleet-readiness-db
+          resources:
+            requests:
+              cpu: {{ .Values.resources.requests.cpu }}
+              memory: {{ .Values.resources.requests.memory }}
+            limits:
+              cpu: {{ .Values.resources.limits.cpu }}
+              memory: {{ .Values.resources.limits.memory }}
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /q/health/live
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 6
+      terminationGracePeriodSeconds: 1

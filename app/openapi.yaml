@@ -1,0 +1,383 @@
+openapi: "3.0.3"
+info:
+  title: Aircraft Status Board API
+  version: "1.0.4"
+  description: >-
+    API of Aircraft Status Board, the app an aviation maintenance company runs on its unit server: aircraft status,
+    maintenance work orders, the serial-numbered components installed on each aircraft, and problem reports.
+    Sample application: every unit, tail number, part, serial and document number is fictional.
+paths:
+  /api/info:
+    get:
+      summary: What this server runs
+      description: The app version, the server's local time, the last sync with the system of record, and whether the link is up.
+      operationId: getInfo
+      responses:
+        "200":
+          description: Server and version information
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Info"
+  /api/readiness:
+    get:
+      summary: Fleet readiness at a glance
+      description: Aircraft count by mission capable status, and the mission capable rate (FMC plus PMC over all aircraft).
+      operationId: getReadiness
+      responses:
+        "200":
+          description: Readiness summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadinessSummary"
+  /api/aircraft:
+    get:
+      summary: List aircraft
+      operationId: listAircraft
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/AircraftStatus"
+      responses:
+        "200":
+          description: Aircraft, sorted by tail number
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Aircraft"
+  /api/aircraft/{tailNumber}:
+    get:
+      summary: Get one aircraft by tail number
+      operationId: getAircraft
+      parameters:
+        - $ref: "#/components/parameters/TailNumber"
+      responses:
+        "200":
+          description: The aircraft
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Aircraft"
+        "404":
+          description: No aircraft with that tail number
+  /api/aircraft/{tailNumber}/work-orders:
+    get:
+      summary: List the work orders for one aircraft
+      operationId: listAircraftWorkOrders
+      parameters:
+        - $ref: "#/components/parameters/TailNumber"
+      responses:
+        "200":
+          description: Work orders, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WorkOrder"
+        "404":
+          description: No aircraft with that tail number
+  /api/aircraft/{tailNumber}/components:
+    get:
+      summary: List the serial-numbered components installed on one aircraft
+      description: >-
+        The components the unit tracks (engine-driven hydraulic pump, starter generator), each with its serial
+        number and whether it is serviceable.
+      operationId: listAircraftComponents
+      parameters:
+        - $ref: "#/components/parameters/TailNumber"
+      responses:
+        "200":
+          description: Installed components, by part number
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/InstalledComponent"
+        "404":
+          description: No aircraft with that tail number
+  /api/work-orders:
+    get:
+      summary: List maintenance work orders
+      operationId: listWorkOrders
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/WorkOrderStatus"
+      responses:
+        "200":
+          description: Work orders, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/WorkOrder"
+  /api/work-orders/{workOrderNumber}:
+    get:
+      summary: Get one work order
+      operationId: getWorkOrder
+      parameters:
+        - name: workOrderNumber
+          in: path
+          required: true
+          schema:
+            type: string
+          example: WO-DEMO-0142
+      responses:
+        "200":
+          description: The work order
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkOrder"
+        "404":
+          description: No work order with that number
+  /api/problem-reports:
+    get:
+      summary: List problem reports filed on this server
+      operationId: listProblemReports
+      responses:
+        "200":
+          description: Problem reports, newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ProblemReport"
+    post:
+      summary: File a problem report or change request
+      description: Saved on the unit server. Sending it on to the software team is not part of this sample app.
+      operationId: createProblemReport
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewProblemReport"
+      responses:
+        "201":
+          description: The saved report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemReport"
+        "400":
+          description: whatHappened is missing
+components:
+  parameters:
+    TailNumber:
+      name: tailNumber
+      in: path
+      required: true
+      schema:
+        type: string
+      example: NX-104
+  schemas:
+    AircraftStatus:
+      type: string
+      enum: [FMC, PMC, NMCM, NMCS]
+      description: >-
+        FMC fully mission capable, PMC partially mission capable, NMCM not mission capable for
+        maintenance, NMCS not mission capable for supply (waiting on a part).
+    WorkOrderStatus:
+      type: string
+      enum: [OPEN, IN_WORK, AWAITING_PARTS, COMPLETE]
+    Info:
+      type: object
+      properties:
+        application:
+          type: string
+          example: Aircraft Status Board
+        version:
+          type: string
+          example: 1.0.4
+        builtOn:
+          type: string
+          format: date-time
+        installedOn:
+          type: string
+          format: date-time
+        server:
+          type: string
+          example: Unit server, D Co
+        maintainingUnit:
+          type: string
+          example: D Co (AMC), 9-99 AVN (NOTIONAL)
+        localTime:
+          type: string
+          description: The server's local time (the sample data's clock when one is set)
+          example: "2026-11-29T07:00:00"
+        lastSync:
+          type: string
+          description: Last sync with the system of record, in the server's local time
+          example: "2026-11-29T05:00:00"
+        link:
+          type: object
+          properties:
+            up:
+              type: boolean
+            downSince:
+              type: string
+              nullable: true
+              example: "2026-11-29T05:20:00"
+    ReadinessSummary:
+      type: object
+      properties:
+        aircraft:
+          type: integer
+          example: 12
+        byStatus:
+          type: object
+          additionalProperties:
+            type: integer
+          example: { FMC: 6, PMC: 1, NMCM: 2, NMCS: 3 }
+        missionCapableRate:
+          type: number
+          example: 0.583
+    Aircraft:
+      type: object
+      properties:
+        id:
+          type: integer
+        tailNumber:
+          type: string
+          example: NX-104
+        aircraftType:
+          type: string
+          example: NX-1 utility helicopter (notional)
+        unit:
+          type: string
+          description: The company the aircraft belongs to
+          example: A Co, 9-99 AVN (NOTIONAL)
+        status:
+          $ref: "#/components/schemas/AircraftStatus"
+        statusSince:
+          type: string
+          format: date
+        remarks:
+          type: string
+          nullable: true
+          description: Why the aircraft has this status
+          example: No. 1 hydraulic pump
+        maintenanceLock:
+          $ref: "#/components/schemas/MaintenanceLock"
+    WorkOrder:
+      type: object
+      properties:
+        id:
+          type: integer
+        workOrderNumber:
+          type: string
+          example: WO-DEMO-0142
+        tailNumber:
+          type: string
+          example: NX-104
+        aircraftSystem:
+          type: string
+          example: Hydraulics
+        discrepancy:
+          type: string
+        shop:
+          type: string
+          description: The section doing the work
+          example: Hydraulics
+        priority:
+          type: integer
+          description: 1 is the most urgent
+        status:
+          $ref: "#/components/schemas/WorkOrderStatus"
+        openedOn:
+          type: string
+          format: date
+        partNumber:
+          type: string
+          nullable: true
+          example: DEMO-PN-2041
+        partNomenclature:
+          type: string
+          nullable: true
+          example: Hydraulic pump, engine driven
+        requisitionNumber:
+          type: string
+          nullable: true
+          description: The document number of the part's requisition
+          example: DEMO-DOC-0401
+        partsExpectedOn:
+          type: string
+          format: date
+          nullable: true
+          description: Estimated delivery, from the supply system at the last sync. Empty when there is none.
+        zone:
+          type: string
+          nullable: true
+          example: No. 1 engine
+    InstalledComponent:
+      type: object
+      properties:
+        id:
+          type: integer
+        tailNumber:
+          type: string
+          example: NX-107
+        partNumber:
+          type: string
+          example: DEMO-PN-2041
+        partNomenclature:
+          type: string
+          example: Hydraulic pump, engine driven
+        serialNumber:
+          type: string
+          example: DEMO-SN-0071
+        remainingLifeTenths:
+          type: integer
+          description: Remaining flight hours before overhaul in tenths of an hour (10 = 1.0 hr)
+          example: 640
+        serviceable:
+          type: boolean
+        installedOn:
+          type: string
+          format: date
+    NewProblemReport:
+      type: object
+      required: [whatHappened]
+      properties:
+        tryingTo:
+          type: string
+        whatHappened:
+          type: string
+        screen:
+          type: string
+          example: Fleet status board
+        section:
+          type: string
+          example: Production control
+    ProblemReport:
+      type: object
+      properties:
+        id:
+          type: integer
+        submittedAt:
+          type: string
+          description: Local time on the server
+        tryingTo:
+          type: string
+        whatHappened:
+          type: string
+        screen:
+          type: string
+        section:
+          type: string
+    MaintenanceLock:
+      type: string
+      enum: [NONE, PHASE, ENGINE_TEARDOWN]
+      description: Administrative maintenance shop hold distinct from aircraft status.

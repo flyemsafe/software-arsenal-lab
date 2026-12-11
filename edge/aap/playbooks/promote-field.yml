@@ -1,0 +1,57 @@
+# Workflow node "Promote (field)" in "Edge - Promote patch": checks that every canary device runs
+# new_tag, then moves the field fleet to it and clears promotion=hold. Edge Manager rolls it out one
+# site at a time; a site whose link is down takes it when the link comes back.
+- name: Edge - Promote field
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars/em.yml
+  tasks:
+    - name: Inputs
+      ansible.builtin.assert:
+        that:
+          - new_tag is defined
+          - canary_fleet is defined
+          - field_fleet is defined
+
+    - name: Canary devices
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/devices?labelSelector=fleet%3D{{ canary_fleet }}"
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+      register: canary_devices
+
+    - name: The canary runs {{ new_tag }}
+      ansible.builtin.assert:
+        that: >-
+          canary_devices.json['items'] | length > 0 and
+          canary_devices.json['items'] | selectattr('status.updated.status', 'eq', 'UpToDate')
+          | selectattr('status.os.image', 'match', '.*:' + new_tag + '$') | list | length
+          == canary_devices.json['items'] | length
+        fail_msg: The canary does not run {{ new_tag }}; promote the canary first.
+
+    - name: Read the field fleet
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ field_fleet }}"
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+      register: field
+
+    - name: Move {{ field_fleet }} to {{ new_tag }} and clear the hold
+      ansible.builtin.uri:
+        url: "{{ em_url }}/api/v1/fleets/{{ field_fleet }}"
+        method: PUT
+        headers: "{{ em_headers }}"
+        ca_path: "{{ em_ca }}"
+        body_format: json
+        body: >-
+          {{ field.json | dict2items | rejectattr('key', 'eq', 'status') | items2dict
+             | combine({'metadata': field.json.metadata | combine({'labels': labels}),
+                        'spec': {'template': {'spec': {'os': {'image': repo + ':' + new_tag}}}}}, recursive=true) }}
+      vars:
+        repo: "{{ field.json.spec.template.spec.os.image | regex_replace(':[^:/]+$', '') }}"
+        labels: >-
+          {{ field.json.metadata.labels | default({}) | dict2items | rejectattr('key', 'eq', 'promotion') | items2dict
+             | combine({'last-good': new_tag}) }}
+      changed_when: true

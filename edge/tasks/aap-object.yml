@@ -1,0 +1,50 @@
+# Create or update one AAP object by name through the platform gateway, as the AAP admin.
+# Inputs: obj_api (/api/gateway/v1/, /api/controller/v2/ or /api/eda/v1/), obj_kind (collection
+# path, for example projects), obj_name, obj_body; optional obj_lookup (field to match, default
+# name), obj_query (extra filter, for example &inventory=3), obj_update (false: create only),
+# obj_secret (true: hide the body), obj_key (key in aap_ids, default obj_name).
+# Leaves the object's id in aap_ids[obj_key].
+- name: Find {{ obj_kind }} {{ obj_name }}
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}{{ obj_api }}{{ obj_kind }}/?{{ obj_lookup | default('name') }}={{ obj_name | urlencode }}{{ obj_query | default('') }}
+    headers: "{{ aap_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: found
+
+- name: Create {{ obj_kind }} {{ obj_name }}
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}{{ obj_api }}{{ obj_kind }}/
+    method: POST
+    headers: "{{ aap_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+    body_format: json
+    body: "{{ obj_body }}"
+    status_code: [200, 201]
+  register: created
+  when: found.json.count == 0
+  no_log: "{{ obj_secret | default(false) }}"
+
+# Only when the object differs from the body: EDA refuses any change to a credential type in use,
+# even one that sets the same inputs.
+- name: Update {{ obj_kind }} {{ obj_name }}
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}{{ obj_api }}{{ obj_kind }}/{{ found.json.results[0].id }}/
+    method: PATCH
+    headers: "{{ aap_headers }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+    body_format: json
+    body: "{{ obj_body }}"
+  when: >-
+    found.json.count > 0 and obj_update | default(true)
+    and found.json.results[0] | dict2items | selectattr('key', 'in', obj_body.keys() | list) | items2dict != obj_body
+  no_log: "{{ obj_secret | default(false) }}"
+
+- name: Remember the id
+  ansible.builtin.set_fact:
+    aap_ids: >-
+      {{ aap_ids | default({}) | combine({obj_key | default(obj_name):
+         (created.json.id if found.json.count == 0 else found.json.results[0].id)}) }}
+    aap_ansible_ids: >-
+      {{ aap_ansible_ids | default({}) | combine({obj_key | default(obj_name):
+         ((created.json if found.json.count == 0 else found.json.results[0]).summary_fields.resource.ansible_id
+          | default(''))}) }}

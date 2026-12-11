@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+.leak-scan-terms
+
+# check-app-layout.mjs screenshots
+tools/layout-shots/

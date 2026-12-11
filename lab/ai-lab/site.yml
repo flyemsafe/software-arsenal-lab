@@ -1,0 +1,210 @@
+# The unified booth lab, built on the RHDP "Private Model as a Service" item (OpenShift AI with a GPU worker and
+# the MaaS gateway). From the lab as ordered to every live booth product, in order:
+#   1. a bare-metal worker and OpenShift Virtualization pinned to it (virt/)
+#   2. OpenShift AI 3.5 and US-made models only, reachable through the MaaS gateway (rhoai/, models/)
+#   3. the Advanced App Platform supply chain from its upstream charts: GitLab, Quay, SonarQube, Vault,
+#      Pipelines with Chains, ACS, TAS, TPA, rhdh-gitops (platform/)
+#   4. Developer Hub 2.1 with the Intelligent Assistant on the lab's model and its MCP tools (rhdh21/)
+#   5. Fleet Readiness through that supply chain: deployed, then its prod release tagged, signed, scanned and
+#      promoted (deploy-fleet-readiness.py and promote-release.py in bin/)
+#   6. guest logins (guests/), the model in every Dev Spaces workspace, then internet egress blocked for the hub
+#      and workspaces
+#   7. the edge lab: AAP 2.7 with EDA, Edge Manager 1.4 and four image-mode kits (edge/bin/lab up, then verify)
+#   8. what an invited colleague gets: trusted certificates and guest sign-ins checked (guests/40-check-guest-logins.py)
+# Each step is idempotent; rerun the whole file after any failure.
+#   KUBECONFIG=~/.kube/lab-ai-lab.config ansible-playbook lab/ai-lab/site.yml
+# Then the guide for invited colleagues, written outside the repo (it carries the guest password):
+#   KUBECONFIG=~/.kube/lab-ai-lab.config lab/ai-lab/guests/30-guest-guide.py <folder>
+- name: Unified booth lab on the AI lab
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    kubeconfig: "{{ lookup('ansible.builtin.env', 'KUBECONFIG') }}"
+    here: "{{ playbook_dir }}"
+    repo: "{{ playbook_dir | dirname | dirname }}"
+    lab_name: "{{ kubeconfig | basename | regex_replace('^lab-(.*)\\.config$', '\\1') }}"
+    supply_chain_apps: [catalog-sources, vault, external-secrets, openshift-pipelines, tekton-chains-config, gitlab,
+                        quay, sonarqube, acs, trusted-artifact-signer, trusted-profile-analyzer-prerequisites,
+                        trusted-profile-analyzer, rhdh-gitops, amq-streams, noobaa-mcg, keycloak-backstage-realm]
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: KUBECONFIG names the AI lab
+      ansible.builtin.assert:
+        that: kubeconfig | length > 0
+        fail_msg: Set KUBECONFIG to the AI lab kubeconfig (~/.kube/lab-ai-lab.config from lab-login.py).
+
+    - name: Logged in as a cluster admin
+      ansible.builtin.command: oc auth can-i '*' '*' --all-namespaces
+      changed_when: false
+
+    - name: Cluster apps domain
+      ansible.builtin.command: oc get ingresses.config.openshift.io cluster -o jsonpath={.spec.domain}
+      register: apps_domain_out
+      changed_when: false
+
+    # 1. Virtualization
+    - name: Bare-metal worker MachineSet
+      ansible.builtin.command: "{{ here }}/virt/10-metal-machineset.sh"
+
+    - name: Bare-metal worker Ready
+      ansible.builtin.command:
+        argv: [oc, get, nodes, -l, node-role.kubernetes.io/metal, -o,
+               'jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}']
+      register: metal_ready
+      until: "'True' in metal_ready.stdout"
+      retries: 90
+      delay: 20
+      changed_when: false
+
+    - name: OpenShift Virtualization operator
+      ansible.builtin.command: oc apply -f {{ here }}/virt/20-cnv.yaml
+
+    - name: OpenShift Virtualization CSV succeeded
+      ansible.builtin.command:
+        argv: [oc, get, csv, -n, openshift-cnv, -o, 'jsonpath={.items[?(@.spec.displayName=="OpenShift Virtualization")].status.phase}']
+      register: cnv_csv
+      until: cnv_csv.stdout == 'Succeeded'
+      retries: 60
+      delay: 20
+      changed_when: false
+
+    - name: HyperConverged on the metal worker
+      ansible.builtin.command: oc apply -f {{ here }}/virt/21-hyperconverged.yaml
+
+    # 2. OpenShift AI and models
+    - name: OpenShift AI 3.5
+      ansible.builtin.command: "{{ here }}/rhoai/10-upgrade.sh"
+
+    - name: Models and MaaS tier access
+      ansible.builtin.command: oc apply -f {{ here }}/models/{{ item }}
+      loop: [gpt-oss-20b.yaml, granite-3-3-8b-instruct.yaml, maas-tier-access.yaml, grafana-model-serving.yaml]
+
+    - name: US-made models only
+      ansible.builtin.command: "{{ here }}/models/10-us-models-only.sh"
+
+    - name: gpt-oss-20b ready
+      ansible.builtin.command:
+        argv: [oc, get, llminferenceservice, gpt-oss-20b, -n, llm, -o, 'jsonpath={.status.conditions[?(@.type=="Ready")].status}']
+      register: model_ready
+      until: model_ready.stdout == 'True'
+      retries: 90
+      delay: 20
+      changed_when: false
+
+    # 3. Supply chain
+    - name: Supply-chain Applications
+      ansible.builtin.command: "{{ here }}/platform/10-supply-chain.sh"
+
+    - name: Supply-chain operators installed with Service Mesh left where the ingress operator pinned it
+      ansible.builtin.command: "{{ here }}/platform/20-operator-plan.sh"
+
+    - name: Supply-chain Applications healthy
+      ansible.builtin.command: oc get application {{ item }} -n openshift-gitops -o jsonpath={.status.health.status}
+      register: app_health
+      until: app_health.stdout == 'Healthy'
+      retries: 90
+      delay: 20
+      changed_when: false
+      loop: "{{ supply_chain_apps }}"
+
+    - name: Trusted Profile Analyzer's database has room for the importers
+      ansible.builtin.command: "{{ here }}/platform/30-tpa-database.sh"
+
+    # The Pipelines operator exposes the Results API on an edge route, but the API serves TLS itself, so the
+    # router's plain HTTP gets 400 on every path. Its service carries a service-CA cert: reencrypt to it.
+    - name: Tekton Results route reencrypts to the API
+      ansible.builtin.command: >-
+        oc patch tektonconfig config --type merge -p '{"spec":{"result":{"route_tls_termination":"reencrypt"}}}'
+
+    # 4. Developer Hub 2.1
+    - name: Developer Hub 2.1 operator
+      ansible.builtin.command: oc apply -f {{ here }}/rhdh21/00-operator.yaml
+
+    - name: Developer Hub operator CSV succeeded
+      ansible.builtin.command:
+        argv: [oc, get, csv, -n, rhdh-operator, -o, 'jsonpath={.items[?(@.spec.displayName=="Red Hat Developer Hub Operator")].status.phase}']
+      register: rhdh_csv
+      until: rhdh_csv.stdout == 'Succeeded'
+      retries: 60
+      delay: 20
+      changed_when: false
+
+    - name: Hub namespace
+      ansible.builtin.shell: oc get ns rhdh21 || oc create ns rhdh21
+      changed_when: false
+
+    - name: Hub secrets (MCP token, model token, GitLab and SonarQube from Vault)
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - "{{ here }}/rhdh21/26-mcp-token.sh"
+        - "{{ here }}/rhdh21/20-llm-secret.sh"
+        - oc apply -f {{ here }}/rhdh21/30-platform-secrets.yaml
+
+    - name: Hub config from templates
+      ansible.builtin.command: oc apply -f -
+      args:
+        stdin: "{{ lookup('ansible.builtin.template', here + '/rhdh21/' + item + '.yaml.j2') }}"
+      vars:
+        apps_domain: "{{ apps_domain_out.stdout }}"
+      loop: [21-app-config, 24-ai-assets]
+
+    - name: Hub config, plugins and instance
+      ansible.builtin.command: oc apply -f {{ here }}/rhdh21/{{ item }}
+      loop: [22-lightspeed-stack.yaml, 23-dynamic-plugins.yaml, 25-rhdh-profile.yaml, 11-plugin-cache.yaml,
+             10-backstage.yaml]
+
+    - name: Hub restarted on the current config
+      ansible.builtin.command: oc rollout restart deployment/backstage-developer-hub -n rhdh21
+
+    - name: Hub rolled out
+      ansible.builtin.command: oc rollout status deployment/backstage-developer-hub -n rhdh21 --timeout=20m
+      changed_when: false
+
+    # 5. Fleet Readiness
+    - name: Fleet Readiness through the supply chain
+      ansible.builtin.command: >-
+        {{ repo }}/bin/deploy-fleet-readiness.py --lab {{ lab_name }}
+
+    - name: Fleet Readiness prod release promoted through Chains, ACS, TPA and Conforma
+      ansible.builtin.command: >-
+        {{ repo }}/bin/promote-release.py
+        {{ (lookup('ansible.builtin.file', repo + '/fleet-readiness/manifests/app/values/values-prod.yaml')
+        | from_yaml).image.tag }} --lab {{ lab_name }}
+
+    # 6. Guest logins, then the model and egress block in every Dev Spaces namespace (the guests' included)
+    - name: Guest logins (view-only, plus a Dev Spaces namespace each)
+      ansible.builtin.command: "{{ here }}/guests/10-guest-accounts.py"
+
+    - name: Fleet Readiness 1.0 and 1.1 for guests, apart from the demo's dev and prod
+      ansible.builtin.command: "{{ here }}/guests/20-fleet-readiness-versions.py"
+
+    - name: Model env in every workspace
+      ansible.builtin.command: "{{ here }}/devspaces/10-model-env.sh"
+
+    - name: Internet egress blocked for the hub and the workspaces
+      ansible.builtin.command: "{{ here }}/egress/egress-firewall.sh"
+
+    # 7. Edge
+    - name: Edge lab build
+      ansible.builtin.command: "{{ repo }}/edge/bin/lab up"
+
+    - name: Edge lab build finished
+      ansible.builtin.command: "{{ repo }}/edge/bin/lab wait"
+      changed_when: false
+
+    # The fleets roll the kits from the install release to the good one after the build ends, one kit at
+    # a time per site, so verify passes only once every kit is enrolled and up to date.
+    - name: Edge lab verified (four kits enrolled in Edge Manager on the signed good release)
+      ansible.builtin.shell: "{{ repo }}/edge/bin/lab verify && {{ repo }}/edge/bin/lab wait"
+      register: edge_verify
+      until: edge_verify.rc == 0
+      retries: 20
+      delay: 60
+      changed_when: false
+
+    # 8. Guests
+    - name: Guest logins see every product on a trusted certificate and cannot change the demo
+      ansible.builtin.command: "{{ here }}/guests/40-check-guest-logins.py"
+      changed_when: false

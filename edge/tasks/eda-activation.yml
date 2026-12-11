@@ -1,0 +1,39 @@
+# Turn the Canary watch rulebook activation off or on, as the AAP admin, and wait until it is.
+# Input: activation_action (disable or enable). Runs on localhost.
+- name: Saved tokens
+  ansible.builtin.include_vars:
+    file: "{{ edge_tokens_file }}"
+    name: edge_tokens
+  no_log: true
+
+- name: Find Canary watch
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}/api/eda/v1/activations/?name={{ (aap_prefix + ' - Canary watch') | urlencode }}
+    headers:
+      Authorization: Bearer {{ edge_tokens.aap_admin }}
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: watch
+  failed_when: watch.json.count != 1
+
+- name: Canary watch {{ activation_action }}d
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}/api/eda/v1/activations/{{ watch.json.results[0].id }}/{{ activation_action }}/
+    method: POST
+    headers:
+      Authorization: Bearer {{ edge_tokens.aap_admin }}
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+    status_code: [204]
+  when: watch.json.results[0].is_enabled != (activation_action == 'enable')
+
+- name: Canary watch {{ 'running' if activation_action == 'enable' else 'stopped' }}
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}/api/eda/v1/activations/{{ watch.json.results[0].id }}/
+    headers:
+      Authorization: Bearer {{ edge_tokens.aap_admin }}
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+  register: state
+  until: >-
+    state.json.status == 'running' if activation_action == 'enable'
+    else state.json.status in ['stopped', 'completed', 'failed', 'error']
+  retries: 30
+  delay: 10

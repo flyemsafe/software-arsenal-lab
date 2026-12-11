@@ -1,0 +1,75 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: spec-tests-secured
+  namespace: {{ .Values.namespace }}
+spec:
+  description: >-
+    Execute the spec-anchored regression suite (ControlledExchangeSpecTest) derived from
+    docs/specs/controlled-exchange-spec.md and docs/specs/maintenance-feed-icd.md, and
+    emit Tekton Chains signed task results.
+  params:
+    - name: SPEC_TEST_CLASS
+      type: string
+      default: "ControlledExchangeSpecTest"
+    - name: REQUIRE_MIRROR_SETTINGS
+      type: string
+      default: "{{ .Values.mavenMirror.enforce }}"
+    - name: MAVEN_PROFILE
+      type: string
+      default: "{{ .Values.mavenMirror.profile }}"
+  results:
+    - name: SPEC_TESTS_RESULT
+      description: Spec-anchored JUnit gate status (PASSED or FAILED)
+    - name: SPEC_TESTS_SUMMARY
+      description: JSON summary of spec-anchored test execution for Tekton Chains attestation
+  workspaces:
+    - name: source
+    - name: maven-cache
+      optional: true
+    - name: maven-settings
+      description: settings.xml for the private vetted Maven mirror
+      optional: true
+  steps:
+    - name: run-spec-tests
+      image: registry.access.redhat.com/ubi9/openjdk-21:1.20
+      workingDir: $(workspaces.source.path)
+      env:
+        - name: MAVEN_OPTS
+          value: "-Dmaven.repo.local=$(workspaces.maven-cache.path)/.m2/repository"
+      script: |
+        #!/usr/bin/env bash
+        set -uo pipefail
+
+        settings=()
+        if [ -f "$(workspaces.maven-settings.path)/settings.xml" ]; then
+          settings=(-s "$(workspaces.maven-settings.path)/settings.xml")
+        elif [ "$(params.REQUIRE_MIRROR_SETTINGS)" = "true" ]; then
+          echo "ERROR: REQUIRE_MIRROR_SETTINGS is true but maven-settings/settings.xml is missing" >&2
+          echo -n "FAILED" > "$(results.SPEC_TESTS_RESULT.path)"
+          exit 1
+        fi
+
+        profile_args=()
+        if [ -n "$(params.MAVEN_PROFILE)" ]; then
+          profile_args=("-P$(params.MAVEN_PROFILE)")
+        fi
+
+        SPEC_SUITE="$(params.SPEC_TEST_CLASS)"
+        if [ -z "${SPEC_SUITE}" ]; then
+          SPEC_SUITE="ControlledExchangeSpecTest"
+        fi
+
+        mvn -B "${settings[@]}" "${profile_args[@]}" test -Dtest="${SPEC_SUITE}"
+        MVN_EXIT=$?
+
+        REPORT_COUNT=$(ls target/surefire-reports/TEST-*.xml 2>/dev/null | wc -l | tr -d ' ')
+        if [ "${MVN_EXIT}" -eq 0 ]; then
+          echo -n "PASSED" > "$(results.SPEC_TESTS_RESULT.path)"
+          printf '{"suite":"%s","status":"PASSED","reports":%s}' "$(params.SPEC_TEST_CLASS)" "${REPORT_COUNT}" > "$(results.SPEC_TESTS_SUMMARY.path)"
+        else
+          echo -n "FAILED" > "$(results.SPEC_TESTS_RESULT.path)"
+          printf '{"suite":"%s","status":"FAILED","reports":%s}' "$(params.SPEC_TEST_CLASS)" "${REPORT_COUNT}" > "$(results.SPEC_TESTS_SUMMARY.path)"
+        fi
+
+        exit "${MVN_EXIT}"

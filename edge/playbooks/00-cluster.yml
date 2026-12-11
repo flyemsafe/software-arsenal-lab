@@ -1,0 +1,182 @@
+# Cluster layer, run from the laptop as the lab admin: namespaces, the internal registry, the two
+# server VMs (Edge Manager and AAP) with their Services and Routes, and an SSH key.
+# Reads the lab's own domain; writes it to the state file the later playbooks read.
+- name: Cluster objects for the edge lab
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    KUBECONFIG: "{{ kubeconfig }}"
+  tasks:
+    - name: KUBECONFIG names the lab's kubeconfig
+      ansible.builtin.assert:
+        that: kubeconfig | length > 0
+        fail_msg: Set KUBECONFIG to the lab kubeconfig (~/.kube/lab-<name>.config from lab-login.py).
+
+    - name: Logged in as a cluster admin
+      ansible.builtin.command: oc auth can-i '*' '*' --all-namespaces
+      changed_when: false
+
+    - name: virtctl is installed (the SSH path to every VM)
+      ansible.builtin.command: virtctl version --client
+      changed_when: false
+
+    - name: State directory outside the repo
+      ansible.builtin.file:
+        path: "{{ edge_state_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: SSH key for the VMs
+      ansible.builtin.command: ssh-keygen -q -t ed25519 -N "" -C edge-lab -f {{ edge_ssh_key }}
+      args:
+        creates: "{{ edge_ssh_key }}"
+
+    - name: Cluster apps domain
+      ansible.builtin.command: oc get ingresses.config.openshift.io cluster -o jsonpath={.spec.domain}
+      register: apps_domain_out
+      changed_when: false
+
+    # The tokens, CA files and facts in the state directory belong to one lab. On a new lab they
+    # would point at servers that are gone, and aap-token.yml would reuse a dead token, so move them
+    # into a folder named after the old lab's domain before anything reads them.
+    - name: Facts of the lab the state directory was last built for
+      ansible.builtin.slurp:
+        src: "{{ edge_facts_file }}"
+      register: old_facts
+      failed_when: false
+
+    - name: Move the previous lab's state aside
+      when:
+        - old_facts.content is defined
+        - (old_facts.content | b64decode | from_yaml).apps_domain != apps_domain_out.stdout
+      vars:
+        old_domain: "{{ (old_facts.content | b64decode | from_yaml).apps_domain }}"
+      block:
+        - name: Folder for the previous lab
+          ansible.builtin.file:
+            path: "{{ edge_state_dir }}/previous-{{ old_domain }}"
+            state: directory
+            mode: "0700"
+        - name: Move its lab-bound files
+          ansible.builtin.command: >-
+            mv {{ edge_state_dir }}/{{ item }} {{ edge_state_dir }}/previous-{{ old_domain }}/{{ item }}
+          args:
+            removes: "{{ edge_state_dir }}/{{ item }}"
+          loop: [cluster.yml, tokens.yml, aap-ca.pem, rhem-ca.pem]
+
+    - name: Internal registry state
+      ansible.builtin.command: >-
+        oc get configs.imageregistry.operator.openshift.io cluster -o jsonpath={.spec.managementState}
+      register: registry_state
+      changed_when: false
+
+    - name: Turn on the internal registry with its own volume
+      when: registry_state.stdout == 'Removed'
+      block:
+        - name: Registry volume
+          ansible.builtin.command: oc apply -f -
+          args:
+            stdin: "{{ lookup('ansible.builtin.template', '../templates/cluster/registry-pvc.yaml.j2') }}"
+        - name: Registry managed, one replica on that volume
+          ansible.builtin.command: >-
+            oc patch configs.imageregistry.operator.openshift.io cluster --type merge
+            -p '{"spec":{"managementState":"Managed","replicas":1,"rolloutStrategy":"Recreate",
+            "storage":{"pvc":{"claim":"image-registry-storage"}}}}'
+
+    - name: Registry available
+      ansible.builtin.command: >-
+        oc get deployment image-registry -n openshift-image-registry
+        -o jsonpath={.status.availableReplicas}
+      register: registry_ready
+      until: registry_ready.stdout | default('0', true) | int >= 1
+      retries: 60
+      delay: 10
+      changed_when: false
+
+    - name: Namespaces, registry access and the image pusher
+      ansible.builtin.command: oc apply -f -
+      args:
+        stdin: "{{ lookup('ansible.builtin.template', '../templates/cluster/namespaces.yaml.j2') }}"
+
+    # A freshly installed OpenShift Virtualization rejects VirtualMachines until its webhooks serve.
+    # argv keeps the quotes around Available; a command string drops them and oc rejects the filter.
+    - name: OpenShift Virtualization available
+      ansible.builtin.command:
+        argv: [oc, get, hyperconverged, kubevirt-hyperconverged, -n, openshift-cnv, -o,
+               'jsonpath={.status.conditions[?(@.type=="Available")].status}']
+      register: hco_available
+      until: hco_available.stdout == 'True'
+      retries: 60
+      delay: 20
+      changed_when: false
+
+    - name: Server VMs, Services and Routes
+      ansible.builtin.command: oc apply -f -
+      args:
+        stdin: "{{ lookup('ansible.builtin.template', '../templates/cluster/server.yaml.j2') }}"
+      vars:
+        vm_name: "{{ item }}"
+        size: "{{ servers[item] }}"
+        host_fqdn: "{{ item }}-{{ edge_namespace }}.{{ apps_domain_out.stdout }}"
+        ssh_pubkey: "{{ lookup('ansible.builtin.file', edge_ssh_key + '.pub') }}"
+      loop: "{{ servers.keys() | list }}"
+
+    - name: Edge Manager Service address (kits reach port 7443 through it)
+      ansible.builtin.command: oc get service rhem -n {{ edge_namespace }} -o jsonpath={.spec.clusterIP}
+      register: rhem_cluster_ip_out
+      changed_when: false
+
+    # argv keeps the backslash: in a command string it is dropped, the jsonpath then reads a
+    # nested key, and the result is empty.
+    - name: Service CA, which signs the internal registry's certificate
+      ansible.builtin.command:
+        argv: [oc, get, configmap, openshift-service-ca.crt, -n, "{{ edge_namespace }}", -o, 'jsonpath={.data.service-ca\.crt}']
+      register: service_ca
+      changed_when: false
+      failed_when: service_ca.rc != 0 or 'BEGIN CERTIFICATE' not in service_ca.stdout
+
+    # The Routes serve the cluster ingress certificate once the VMs have their own CAs, while the playbooks
+    # pin those CAs; 20-aap.yml and 30-rhem.yml append this root so one CA file verifies either path.
+    - name: Root CA of the cluster ingress certificate
+      ansible.builtin.command: "{{ playbook_dir }}/../tools/ingress-root-ca.py console-openshift-console.{{ apps_domain_out.stdout }}"
+      register: ingress_root
+      changed_when: false
+
+    - name: Lab facts for the later playbooks
+      ansible.builtin.copy:
+        dest: "{{ edge_facts_file }}"
+        mode: "0600"
+        content: "{{ facts | to_nice_yaml }}"
+      vars:
+        facts:
+          apps_domain: "{{ apps_domain_out.stdout }}"
+          rhem_host: "rhem-{{ edge_namespace }}.{{ apps_domain_out.stdout }}"
+          aap_host: "aap-{{ edge_namespace }}.{{ apps_domain_out.stdout }}"
+          rhem_cluster_ip: "{{ rhem_cluster_ip_out.stdout }}"
+          service_ca_pem: "{{ service_ca.stdout }}"
+          ingress_root_pem: "{{ ingress_root.stdout }}"
+
+    - name: Server VMs running
+      ansible.builtin.command: >-
+        oc get vmi {{ item }} -n {{ edge_namespace }} -o jsonpath={.status.phase}
+      register: vmi_phase
+      until: vmi_phase.stdout == 'Running'
+      retries: 90
+      delay: 20
+      changed_when: false
+      failed_when: false
+      loop: "{{ servers.keys() | list }}"
+
+    - name: Every server VM reached Running
+      ansible.builtin.assert:
+        that: vmi_phase.results | map(attribute='stdout') | unique == ['Running']
+        fail_msg: A server VM did not start; see oc get vm,vmi,dv -n {{ edge_namespace }}.
+
+- name: SSH to the server VMs
+  hosts: servers
+  gather_facts: false
+  tasks:
+    - name: Wait for cloud-init and SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 900

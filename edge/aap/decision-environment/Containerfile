@@ -1,0 +1,9 @@
+# Decision environment for the canary watch: the supported EDA decision environment plus the
+# depot.edge collection, which carries the Edge Manager event source. Built from edge/aap.
+ARG BASE
+FROM ${BASE}
+COPY collection /tmp/depot-edge
+RUN ansible-galaxy collection build /tmp/depot-edge --output-path /tmp/depot-edge-build \
+ && ansible-galaxy collection install /tmp/depot-edge-build/depot-edge-*.tar.gz \
+      -p /usr/share/ansible/collections \
+ && rm -rf /tmp/depot-edge /tmp/depot-edge-build

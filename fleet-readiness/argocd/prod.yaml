@@ -1,0 +1,45 @@
+# Rendered and applied by bin/deploy-fleet-readiness.py, which fills the {{ name }} placeholders
+# from the cluster. Same instance, project and sync policy as the lab's parasol-insurance-secured apps.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: fleet-readiness-prod
+  namespace: rhdh-gitops
+  labels:
+    # The Component's argocd/app-selector annotation matches this label.
+    app.kubernetes.io/instance: fleet-readiness
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: fleet-readiness-prod
+  source:
+    repoURL: https://{{ gitlab_host }}/fleet/fleet-readiness-manifests.git
+    targetRevision: main
+    path: app
+    helm:
+      valueFiles:
+        - values/values-prod.yaml
+      valuesObject:
+        gitlab:
+          host: "{{ gitlab_host }}"
+        registry:
+          host: "{{ quay_host }}"
+        cluster:
+          subdomain: "{{ cluster_subdomain }}"
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 10
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 2m0s
+    syncOptions:
+      - CreateNamespace=true
+      - RespectIgnoreDifferences=true
+      - SkipDryRunOnMissingResource=true

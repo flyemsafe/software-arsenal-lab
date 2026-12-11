@@ -1,0 +1,97 @@
+# Register both server VMs with the account's activation key, so they draw RHEL and, on the Edge
+# Manager VM, the Device Edge entitlement that carries the Edge Manager repository. Log both in to
+# registry.redhat.io and trust the internal registry.
+- name: Subscriptions and base packages on the servers
+  hosts: servers
+  become: true
+  vars_files:
+    - "{{ edge_facts_file }}"
+  tasks:
+    - name: Secrets file was passed
+      ansible.builtin.assert:
+        that:
+          - rhsm_org_id | default('') | length > 0
+          - rhsm_activation_key | default('') | length > 0
+          - registry_username | default('') | length > 0
+          - registry_password | default('') | length > 0
+        fail_msg: Pass the secrets file with -e @<file> (see secrets.yml.example).
+
+    - name: Hostname is the Route's name (Edge Manager and AAP both need a fully qualified name)
+      ansible.builtin.command: hostname -f
+      register: fqdn
+      changed_when: false
+      failed_when: fqdn.stdout != lookup('ansible.builtin.vars', inventory_hostname ~ '_host')
+
+    - name: Network facts
+      ansible.builtin.setup:
+        gather_subset: [network]
+
+    # Cluster DNS resolves the Route's name to the ingress, so services on the VM that dial their
+    # own name (the AAP installer reaches PostgreSQL that way) would leave the VM.
+    - name: The VM's own name resolves to the VM
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '\s{{ fqdn.stdout | regex_escape }}(\s|$)'
+        line: "{{ ansible_default_ipv4.address }} {{ fqdn.stdout }} {{ fqdn.stdout.split('.')[0] }}"
+
+    - name: Registration state
+      ansible.builtin.command: subscription-manager identity
+      register: identity
+      changed_when: false
+      failed_when: false
+
+    - name: Register with the activation key
+      ansible.builtin.command: >-
+        subscription-manager register --org {{ rhsm_org_id }} --activationkey {{ rhsm_activation_key }}
+      when: identity.rc != 0
+      no_log: true
+
+    - name: Edge Manager repository
+      ansible.builtin.command: subscription-manager repos --enable {{ rhem_repo }}
+      when: inventory_hostname == 'rhem'
+      register: rhem_repo_enable
+      changed_when: "'is enabled' in rhem_repo_enable.stdout"
+
+    - name: Base packages
+      ansible.builtin.dnf:
+        name: "{{ ['podman', 'skopeo', 'patch', 'tar'] + (['ansible-core', 'python3-requests'] if inventory_hostname == 'aap' else []) }}"
+        state: present
+
+    - name: Drop-in directories for journald and the registry certificate
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - /etc/systemd/journald.conf.d
+        - /etc/containers/certs.d/{{ internal_registry }}
+
+    - name: Persistent journal, so a failed boot can be read afterwards
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/edge-lab.conf
+        mode: "0644"
+        content: |
+          [Journal]
+          Storage=persistent
+      notify: Restart journald
+
+    - name: Trust the internal registry's certificate
+      ansible.builtin.copy:
+        dest: /etc/containers/certs.d/{{ internal_registry }}/ca.crt
+        mode: "0644"
+        content: "{{ service_ca_pem }}\n"
+
+    - name: Log in to registry.redhat.io as root and as the install user
+      ansible.builtin.command: podman login -u {{ registry_username }} --password-stdin registry.redhat.io
+      args:
+        stdin: "{{ registry_password }}"
+      become_user: "{{ item }}"
+      loop: [root, edge-admin]
+      changed_when: false
+      no_log: true
+
+  handlers:
+    - name: Restart journald
+      ansible.builtin.systemd_service:
+        name: systemd-journald
+        state: restarted

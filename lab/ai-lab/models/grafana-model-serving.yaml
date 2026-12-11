@@ -1,0 +1,59 @@
+# Model-serving view for the vLLM engines OpenShift AI runs as LLMInferenceService.
+# Reads the kserve_vllm:* series the kserve-llm-isvc-vllm-engine PodMonitor scrapes, through the lab
+# Grafana's existing Thanos datasource. Apply: oc apply -n grafana -f grafana-model-serving.yaml
+apiVersion: grafana.integreatly.org/v1beta1
+kind: GrafanaDashboard
+metadata:
+  name: model-serving
+  namespace: grafana
+spec:
+  instanceSelector:
+    matchLabels:
+      app.kubernetes.io/instance: grafana
+  json: |
+    {
+      "uid": "model-serving",
+      "title": "OpenShift AI model serving (vLLM)",
+      "timezone": "browser",
+      "refresh": "30s",
+      "time": {"from": "now-30m", "to": "now"},
+      "templating": {"list": [
+        {"name": "ds", "type": "datasource", "query": "prometheus", "hide": 2},
+        {"name": "model", "label": "Model", "type": "query", "datasource": {"type": "prometheus", "uid": "${ds}"},
+         "query": {"query": "label_values(kserve_vllm:generation_tokens_total, llm_isvc_name)", "refId": "m"},
+         "refresh": 2, "includeAll": false}
+      ]},
+      "panels": [
+        {"id": 1, "type": "stat", "title": "Generation throughput", "gridPos": {"x": 0, "y": 0, "w": 6, "h": 5},
+         "datasource": {"type": "prometheus", "uid": "${ds}"}, "fieldConfig": {"defaults": {"unit": "tokens/s", "decimals": 1}},
+         "targets": [{"refId": "A", "expr": "sum(rate(kserve_vllm:generation_tokens_total{llm_isvc_name=\"$model\"}[2m]))"}]},
+        {"id": 2, "type": "stat", "title": "Requests running", "gridPos": {"x": 6, "y": 0, "w": 6, "h": 5},
+         "datasource": {"type": "prometheus", "uid": "${ds}"},
+         "targets": [{"refId": "A", "expr": "sum(kserve_vllm:num_requests_running{llm_isvc_name=\"$model\"})"}]},
+        {"id": 3, "type": "stat", "title": "Requests waiting", "gridPos": {"x": 12, "y": 0, "w": 6, "h": 5},
+         "datasource": {"type": "prometheus", "uid": "${ds}"},
+         "targets": [{"refId": "A", "expr": "sum(kserve_vllm:num_requests_waiting{llm_isvc_name=\"$model\"})"}]},
+        {"id": 4, "type": "stat", "title": "KV cache in use", "gridPos": {"x": 18, "y": 0, "w": 6, "h": 5},
+         "datasource": {"type": "prometheus", "uid": "${ds}"}, "fieldConfig": {"defaults": {"unit": "percentunit", "decimals": 1}},
+         "targets": [{"refId": "A", "expr": "avg(kserve_vllm:kv_cache_usage_perc{llm_isvc_name=\"$model\"})"}]},
+        {"id": 5, "type": "timeseries", "title": "Token throughput", "gridPos": {"x": 0, "y": 5, "w": 12, "h": 9},
+         "datasource": {"type": "prometheus", "uid": "${ds}"}, "fieldConfig": {"defaults": {"unit": "tokens/s"}},
+         "targets": [
+           {"refId": "A", "legendFormat": "generated", "expr": "sum(rate(kserve_vllm:generation_tokens_total{llm_isvc_name=\"$model\"}[2m]))"},
+           {"refId": "B", "legendFormat": "prompt", "expr": "sum(rate(kserve_vllm:prompt_tokens_total{llm_isvc_name=\"$model\"}[2m]))"}]},
+        {"id": 6, "type": "timeseries", "title": "Time to first token", "gridPos": {"x": 12, "y": 5, "w": 12, "h": 9},
+         "datasource": {"type": "prometheus", "uid": "${ds}"}, "fieldConfig": {"defaults": {"unit": "s"}},
+         "targets": [
+           {"refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.5, sum by (le)(rate(kserve_vllm:time_to_first_token_seconds_bucket{llm_isvc_name=\"$model\"}[2m])))"},
+           {"refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum by (le)(rate(kserve_vllm:time_to_first_token_seconds_bucket{llm_isvc_name=\"$model\"}[2m])))"}]},
+        {"id": 7, "type": "timeseries", "title": "End-to-end request latency", "gridPos": {"x": 0, "y": 14, "w": 12, "h": 9},
+         "datasource": {"type": "prometheus", "uid": "${ds}"}, "fieldConfig": {"defaults": {"unit": "s"}},
+         "targets": [
+           {"refId": "A", "legendFormat": "p50", "expr": "histogram_quantile(0.5, sum by (le)(rate(kserve_vllm:e2e_request_latency_seconds_bucket{llm_isvc_name=\"$model\"}[2m])))"},
+           {"refId": "B", "legendFormat": "p95", "expr": "histogram_quantile(0.95, sum by (le)(rate(kserve_vllm:e2e_request_latency_seconds_bucket{llm_isvc_name=\"$model\"}[2m])))"}]},
+        {"id": 8, "type": "timeseries", "title": "Completed requests by finish reason", "gridPos": {"x": 12, "y": 14, "w": 12, "h": 9},
+         "datasource": {"type": "prometheus", "uid": "${ds}"}, "fieldConfig": {"defaults": {"unit": "reqps"}},
+         "targets": [{"refId": "A", "legendFormat": "{{finished_reason}}", "expr": "sum by (finished_reason)(rate(kserve_vllm:request_success_total{llm_isvc_name=\"$model\"}[2m]))"}]}
+      ],
+      "schemaVersion": 39
+    }

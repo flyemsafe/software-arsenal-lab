@@ -1,0 +1,138 @@
+# Developer Hub 2.1 app-config for the AI lab, a template: site.yml fills apps_domain from the cluster.
+# GitLab and SonarQube are the lab's own (platform/10-supply-chain.sh); their tokens arrive as env from the
+# gitlab-token and sonarqube-secret Secrets (30-platform-secrets.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rhdh21-app-config
+  namespace: rhdh21
+data:
+  app-config.yaml: |
+    app:
+      title: Paved Path Developer Hub
+      baseUrl: https://backstage-developer-hub-rhdh21.{{ apps_domain }}
+    backend:
+      baseUrl: https://backstage-developer-hub-rhdh21.{{ apps_domain }}
+      cors:
+        origin: https://backstage-developer-hub-rhdh21.{{ apps_domain }}
+      auth:
+        externalAccess:
+          - type: static
+            options:
+              token: ${MCP_TOKEN}
+              subject: mcp-clients
+      actions:
+        pluginSources:
+          - catalog
+          - scorecard
+          - software-catalog-mcp-extras
+          - scaffolder-mcp-extras
+          - techdocs-mcp-extras
+    auth:
+      environment: development
+      providers:
+        guest:
+          dangerouslyAllowOutsideDevelopment: true
+    signInPage: guest
+    integrations:
+      gitlab:
+        - host: gitlab-gitlab.{{ apps_domain }}
+          baseUrl: https://gitlab-gitlab.{{ apps_domain }}
+          apiBaseUrl: https://gitlab-gitlab.{{ apps_domain }}/api/v4
+          token: ${GITLAB_TOKEN}
+    gitlab:
+      host: gitlab-gitlab.{{ apps_domain }}
+      token: ${GITLAB_TOKEN}
+    sonarqube:
+      baseUrl: https://sonarqube-sonarqube.{{ apps_domain }}
+      apiKey: ${SONARQUBE_API_KEY}
+      authType: Bearer
+    # Collect every 10 minutes so a fresh lab shows metrics without waiting for the hourly default.
+    scorecard:
+      metricProviders:
+        sonarqube:
+          qualityGate:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          openIssues:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          securityRating:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          securityIssues:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          securityReviewRating:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          securityHotspots:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          reliabilityRating:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          reliabilityIssues:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          maintainabilityRating:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          maintainabilityIssues:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          codeCoverage:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+          codeDuplications:
+            schedule:
+              frequency: { minutes: 10 }
+              timeout: { minutes: 5 }
+              initialDelay: { seconds: 30 }
+    catalog:
+      rules:
+        - allow: [Component, System, API, Resource, Location, Template, Domain, Group, User, AiResource, AiModelServerAPI]
+      locations:
+        - type: file
+          target: /opt/app-root/src/catalog/ai-assets.yaml
+      providers:
+        gitlab:
+          default:
+            host: gitlab-gitlab.{{ apps_domain }}
+            branch: main
+            fallbackBranch: main
+            entityFilename: catalog-info.yaml
+            schedule:
+              frequency: { minutes: 5 }
+              timeout: { minutes: 3 }
+    intelligent-assistant:
+      mcpServers:
+        - name: mcp-integration-tools
+          token: ${MCP_TOKEN}
+      prompts:
+        - title: What is fleet-readiness?
+          message: Using the software catalog, describe the fleet-readiness component, its API, and who owns it.
+        - title: Quality gate
+          message: What do the scorecard metrics say about fleet-readiness code quality?

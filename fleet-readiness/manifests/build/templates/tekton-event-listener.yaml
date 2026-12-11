@@ -1,0 +1,72 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: EventListener
+metadata:
+  name: fleet-readiness-listener
+  namespace: {{ .Values.namespace }}
+spec:
+  serviceAccountName: fleet-readiness-build
+  triggers:
+    - name: push
+      interceptors:
+        - ref:
+            name: gitlab
+            kind: ClusterInterceptor
+          params:
+            - name: secretRef
+              value:
+                secretName: gitlab-webhook-secret
+                secretKey: token
+            - name: eventTypes
+              value:
+                - "Push Hook"
+        - ref:
+            name: cel
+            kind: ClusterInterceptor
+          params:
+            - name: filter
+              value: "body.ref == 'refs/heads/main' && body.after != '0000000000000000000000000000000000000000'"
+      bindings:
+        - ref: fleet-readiness-push-binding
+      template:
+        ref: fleet-readiness-push-template
+    - name: tag-push
+      interceptors:
+        - ref:
+            name: gitlab
+            kind: ClusterInterceptor
+          params:
+            - name: secretRef
+              value:
+                secretName: gitlab-webhook-secret
+                secretKey: token
+            - name: eventTypes
+              value:
+                - "Tag Push Hook"
+        - ref:
+            name: cel
+            kind: ClusterInterceptor
+          params:
+            - name: overlays
+              value:
+                - key: tag_name
+                  expression: "body.ref.split('/').last()"
+      bindings:
+        - ref: fleet-readiness-tag-binding
+      template:
+        ref: fleet-readiness-tag-template
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: fleet-readiness-listener
+  namespace: {{ .Values.namespace }}
+spec:
+  host: el-fleet-readiness-build.{{ .Values.cluster_subdomain }}
+  port:
+    targetPort: http-listener
+  to:
+    kind: Service
+    name: el-fleet-readiness-listener
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect

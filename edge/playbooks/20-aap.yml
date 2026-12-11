@@ -1,0 +1,105 @@
+# AAP 2.7, containerized growth topology on the AAP VM: platform gateway, controller and
+# Event-Driven Ansible, with the subscription manifest. Automation hub is left out; the demo does
+# not use it. Skips the install when the gateway already answers.
+- name: Ansible Automation Platform 2.7
+  hosts: aap
+  vars_files:
+    - "{{ edge_facts_file }}"
+  vars:
+    install_dir: /home/edge-admin/aap-install
+    pg_password: "{{ lookup('ansible.builtin.password', edge_state_dir + '/aap-pg-password', chars=['ascii_letters', 'digits'], length=24) }}"
+  tasks:
+    - name: Installer inputs were passed
+      ansible.builtin.assert:
+        that:
+          - aap_setup_bundle | default('') is file
+          - aap_manifest | default('') is file
+          - aap_admin_password | default('') | length > 0
+        fail_msg: aap_setup_bundle, aap_manifest and aap_admin_password come from the secrets file.
+      delegate_to: localhost
+
+    - name: Gateway state
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}/api/gateway/v1/ping/
+        validate_certs: false
+      register: gateway_ping
+      failed_when: false
+
+    - name: Install
+      when: gateway_ping.status | default(0) != 200
+      block:
+        - name: Install directory
+          ansible.builtin.file:
+            path: "{{ install_dir }}"
+            state: directory
+            mode: "0700"
+
+        - name: Setup bundle
+          ansible.builtin.unarchive:
+            src: "{{ aap_setup_bundle }}"
+            dest: "{{ install_dir }}"
+
+        - name: Manifest
+          ansible.builtin.copy:
+            src: "{{ aap_manifest }}"
+            dest: "{{ install_dir }}/manifest.zip"
+            mode: "0600"
+
+        - name: Setup directory in the bundle
+          ansible.builtin.find:
+            paths: "{{ install_dir }}"
+            patterns: ansible-automation-platform-containerized-setup*
+            file_type: directory
+          register: setup_dir
+
+        - name: One setup directory
+          ansible.builtin.assert:
+            that: setup_dir.files | length == 1
+            fail_msg: Expected one setup directory in {{ install_dir }}.
+
+        - name: Installer inventory
+          ansible.builtin.template:
+            src: ../templates/aap/inventory-growth.j2
+            dest: "{{ setup_dir.files[0].path }}/inventory-edge"
+            mode: "0600"
+          no_log: true
+
+        - name: Run the installer (about 30 to 45 minutes)
+          ansible.builtin.command: >-
+            ansible-playbook -i inventory-edge ansible.containerized_installer.install
+          args:
+            chdir: "{{ setup_dir.files[0].path }}"
+          async: 5400
+          poll: 30
+
+    - name: Gateway answers
+      ansible.builtin.uri:
+        url: https://{{ aap_host }}/api/gateway/v1/ping/
+        validate_certs: false
+      register: gateway_up
+      until: gateway_up.status == 200
+      retries: 30
+      delay: 10
+
+    - name: Installer CA, so Edge Manager can trust the gateway
+      ansible.builtin.slurp:
+        src: /home/edge-admin/aap/tls/ca.cert
+      register: aap_ca
+
+    - name: Keep the CA in the state directory
+      ansible.builtin.copy:
+        dest: "{{ edge_state_dir }}/aap-ca.pem"
+        mode: "0644"
+        content: "{{ aap_ca.content | b64decode }}{{ ingress_root_pem }}"
+      delegate_to: localhost
+
+    - name: Route serves the cluster's trusted certificate, reencrypting to the gateway
+      ansible.builtin.command:
+        argv: [oc, patch, route, aap, -n, "{{ edge_namespace }}", --type, merge, -p,
+               "{{ {'spec': {'tls': {'termination': 'reencrypt', 'insecureEdgeTerminationPolicy': 'Redirect',
+                   'destinationCACertificate': (aap_ca.content | b64decode) ~ ingress_root_pem}}} | to_json }}"]
+      environment:
+        KUBECONFIG: "{{ kubeconfig }}"
+      register: aap_route
+      changed_when: "'no change' not in aap_route.stdout"
+      delegate_to: localhost

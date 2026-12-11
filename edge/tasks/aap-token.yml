@@ -1,0 +1,40 @@
+# Make sure an AAP personal token exists for one user and is saved in the tokens file (mode 600,
+# outside the repo). Inputs: token_key, token_user, token_password, token_scope (read or write).
+# Runs on localhost. Leaves the saved tokens in the fact edge_tokens.
+- name: Saved tokens
+  ansible.builtin.include_vars:
+    file: "{{ edge_tokens_file }}"
+    name: edge_tokens
+  when: edge_tokens_file is file
+  no_log: true
+
+- name: Token for {{ token_user }}
+  ansible.builtin.uri:
+    url: https://{{ aap_host }}/api/gateway/v1/tokens/
+    method: POST
+    url_username: "{{ token_user }}"
+    url_password: "{{ token_password }}"
+    force_basic_auth: true
+    body_format: json
+    body:
+      description: edge-lab {{ token_key }}
+      scope: "{{ token_scope }}"
+    ca_path: "{{ edge_state_dir }}/aap-ca.pem"
+    status_code: 201
+  register: new_token
+  when: token_key not in (edge_tokens | default({}))
+  no_log: true
+
+- name: Save the token
+  ansible.builtin.copy:
+    dest: "{{ edge_tokens_file }}"
+    mode: "0600"
+    content: "{{ (edge_tokens | default({})) | combine({token_key: new_token.json.token}) | to_nice_yaml }}"
+  when: new_token is not skipped
+  no_log: true
+
+- name: Reload saved tokens
+  ansible.builtin.include_vars:
+    file: "{{ edge_tokens_file }}"
+    name: edge_tokens
+  no_log: true

@@ -1,0 +1,48 @@
+apiVersion: triggers.tekton.dev/v1beta1
+kind: TriggerTemplate
+metadata:
+  name: fleet-readiness-push-template
+  namespace: {{ .Values.namespace }}
+spec:
+  params:
+    - name: git-revision
+  resourcetemplates:
+    - apiVersion: tekton.dev/v1
+      kind: PipelineRun
+      metadata:
+        generateName: fleet-readiness-push-
+        namespace: {{ .Values.namespace }}
+        labels:
+          backstage.io/kubernetes-id: fleet-readiness
+          app.kubernetes.io/name: fleet-readiness
+      spec:
+        pipelineRef:
+          name: fleet-readiness-push
+        params:
+          - name: git-revision
+            value: $(tt.params.git-revision)
+        workspaces:
+          - name: source
+            volumeClaimTemplate:
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                resources:
+                  requests:
+                    storage: 2Gi
+          - name: basic-auth
+            secret:
+              secretName: gitlab-basic-auth
+          - name: dockerconfig
+            secret:
+              secretName: quay-push-secret
+          - name: sonar-credentials
+            secret:
+              secretName: sonarqube-credentials
+          - name: maven-cache
+            persistentVolumeClaim:
+              claimName: maven-cache
+          - name: maven-settings
+            secret:
+              secretName: maven-settings
+              optional: true

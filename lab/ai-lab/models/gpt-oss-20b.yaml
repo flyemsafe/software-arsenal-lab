@@ -1,0 +1,60 @@
+# gpt-oss-20b on the AI lab's L40S, served by Red Hat AI Inference Server through llm-d behind the lab's MaaS
+# gateway. US-made open-weight model; backs the Developer Hub Intelligent Assistant because it makes real MCP tool
+# calls in the assistant's agent loop, where Granite 3.3 8B wrote pseudo-code instead. One GPU: scale Granite to 0 first.
+apiVersion: serving.kserve.io/v1alpha1
+kind: LLMInferenceService
+metadata:
+  name: gpt-oss-20b
+  namespace: llm
+  annotations:
+    alpha.maas.opendatahub.io/tiers: '["free", "premium", "enterprise"]'
+    openshift.io/display-name: gpt-oss-20b
+  labels:
+    opendatahub.io/dashboard: "true"
+    opendatahub.io/genai-asset: "true"
+spec:
+  model:
+    name: gpt-oss-20b
+    uri: oci://quay.io/redhat-ai-services/modelcar-catalog:gpt-oss-20b
+  replicas: 1
+  router:
+    gateway:
+      refs:
+        - name: maas-default-gateway
+          namespace: openshift-ingress
+    route: {}
+  template:
+    containers:
+      - name: main
+        image: registry.redhat.io/rhaiis/vllm-cuda-rhel9:3.2.5
+        command: ["python", "-m", "vllm.entrypoints.openai.api_server"]
+        args:
+          - --served-model-name={{.Name}}
+          - --model=/mnt/models
+          - --enable-ssl-refresh
+          - --ssl-certfile=/var/run/kserve/tls/tls.crt
+          - --ssl-keyfile=/var/run/kserve/tls/tls.key
+          - --enable-auto-tool-choice
+          - --tool-call-parser=openai
+          - --gpu-memory-utilization=0.90
+          - --max-model-len=32768
+        ports:
+          - containerPort: 8000
+            name: http
+            protocol: TCP
+        livenessProbe:
+          httpGet: {path: /health, port: 8000, scheme: HTTPS}
+        readinessProbe:
+          httpGet: {path: /health, port: 8000, scheme: HTTPS}
+        resources:
+          limits: {cpu: "6", memory: 48Gi, nvidia.com/gpu: "1"}
+          requests: {cpu: "4", memory: 32Gi, nvidia.com/gpu: "1"}
+        volumeMounts:
+          - {mountPath: /dev/shm, name: shm}
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+    tolerations:
+      - {effect: NoSchedule, key: nvidia.com/gpu, operator: Equal, value: l40-gpu}
+    volumes:
+      - name: shm
+        emptyDir: {medium: Memory, sizeLimit: 2Gi}

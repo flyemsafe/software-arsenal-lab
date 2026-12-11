@@ -1,0 +1,77 @@
+# Settings shared by every playbook. Nothing here names a lab: the cluster's own values are read at
+# run time, and secrets come from the file passed with -e @<secrets file> (see secrets.yml.example).
+
+kubeconfig: "{{ lookup('ansible.builtin.env', 'KUBECONFIG') }}"
+edge_namespace: edge-lab
+airgap_namespace: edge-lab-airgap
+edge_state_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.config/edge-lab"
+edge_ssh_key: "{{ edge_state_dir }}/id_ed25519"
+edge_tokens_file: "{{ edge_state_dir }}/tokens.yml"
+edge_facts_file: "{{ edge_state_dir }}/cluster.yml"
+
+# Product versions the guided demo shows on its closing slide.
+rhem_repo: edge-manager-1.4-for-rhel-9-x86_64-rpms
+rhel_server_datasource: rhel9
+rhel_bootc_image: registry.redhat.io/rhel9/rhel-bootc:9.6
+bootc_image_builder: registry.redhat.io/rhel9/bootc-image-builder:9.6
+postgresql_image: registry.redhat.io/rhel9/postgresql-16:latest
+openjdk_build_image: registry.access.redhat.com/ubi9/openjdk-21:1.20
+de_base_image: registry.redhat.io/ansible-automation-platform-27/de-supported-rhel9:latest
+
+# The two server VMs. AAP 2.7 growth topology wants 16 GiB and 4 vCPU; Edge Manager's small
+# deployment (100 devices) wants 4 vCPU, 4 GiB and 70 GB.
+servers:
+  rhem: {cpu: 4, memory: 8Gi, disk: 80Gi}
+  aap: {cpu: 4, memory: 16Gi, disk: 100Gi}
+kit_size: {cpu: 2, memory: 4Gi}
+
+# Images. Fleet Readiness before FR-118 (1.0.4) and after it (change/01 plus change/02) in each
+# later release; the OS release os_bad carries a database setting that keeps the app from starting.
+internal_registry: image-registry.openshift-image-registry.svc:5000
+app_repo: "{{ internal_registry }}/{{ edge_namespace }}/fleet-readiness"
+db_repo: "{{ internal_registry }}/{{ edge_namespace }}/postgresql-16"
+# The OS image is named for the app it carries and tagged with the app's release, so its digest is
+# the part number for one exact build of Fleet Readiness on RHEL.
+os_name: fleet-readiness-os
+os_repo: "{{ internal_registry }}/{{ edge_namespace }}/{{ os_name }}"
+disk_repo: "{{ internal_registry }}/{{ edge_namespace }}/{{ os_name }}-disk"
+de_repo: "{{ internal_registry }}/{{ edge_namespace }}/edge-de"
+# Four releases of Fleet Readiness OS. os_boot is what a kit is installed with; os_good is the last
+# good release both fleets start on; os_bad fails its health check; os_new is the fix.
+os_boot: "1.0.4"
+os_good: "1.1.0"
+os_bad: "1.2.0"
+os_new: "1.2.1"
+# Sigstore key on the Edge Manager VM that signs every OS image at publish; the public half is also
+# kept in the state directory as os-signing.pub.
+os_signing_dir: /etc/edge-lab/signing
+os_signing_key: "{{ os_signing_dir }}/{{ os_name }}"
+# One attempt, so the beat fits a booth; production keeps 3. greenboot acts on a failed check only once
+# the boot counter has reached 0, so one attempt still boots the bad release twice before falling back.
+greenboot_max_boot_attempts: 1
+# 40-images.yml skips an image already in the registry. OS release tags listed here are rebuilt and
+# re-signed anyway, for a change to the OS image itself (a health check), for example
+# -e '{"os_rebuild": ["1.2.0"]}'. Rebuild only tags no kit is booted on: fleets name the tag, so a
+# kit on an older build of the same tag never takes the new one.
+os_rebuild: []
+
+# Edge Manager objects.
+rhem_ca_path: /etc/flightctl/pki/ca.crt
+fleets:
+  canary: unit-canary
+  field: unit-field
+# The site whose link 81-link.yml cuts and restores.
+link_site: site-b
+
+# AAP objects. Edge Manager mirrors each AAP organization, so this one holds the fleets, the devices
+# and everyone who works on them.
+aap_org: Fleet Readiness
+aap_prefix: Edge
+aap_users:
+  operator: ghost1-operator
+  approver: edge-approver
+  watcher: em-watch
+  automation: em-automation
+# AAP and EDA clone this public repo over HTTPS, no credential. A fork sets its own URL.
+repo_git_url: https://github.com/flyemsafe/software-arsenal-lab.git
+repo_git_branch: main
