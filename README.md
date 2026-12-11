@@ -86,9 +86,6 @@ KUBECONFIG=~/.kube/lab-ai-lab.config lab/ai-lab/guests/30-guest-guide.py <folder
 2. Read the cluster-admin login from the service page and save it as `~/.kube/lab-ai-lab.config` (above).
 3. Run `site.yml`. Step 1 adds an AWS bare-metal worker for the VMs.
 
-Size and cost as built: 3 control-plane nodes, 5 workers, 1 GPU worker (L40S) and 1 bare-metal worker; about
-$300 a day, about $180 without the bare-metal worker. Stop or retire the lab when you are done.
-
 ### Everyone else: your own cluster, with trials and a free developer account
 
 None of this needs a Red Hat employee account. Each product has a no-cost route for evaluation:
