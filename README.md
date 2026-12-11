@@ -11,6 +11,11 @@ a forward site. Version 1.0 cannot help plan a controlled exchange, so planning 
 promoted through Git, and rolled out to kits at sites with no link. Every unit, aircraft, part and person is
 fictional.
 
+## The guided demo
+
+Click through the demo in a browser: **https://flyemsafe.github.io/software-arsenal-lab/** (one offline-capable
+page, `docs/index.html`; use the arrow keys).
+
 ## What is in this repo
 
 | Path | What it is |
