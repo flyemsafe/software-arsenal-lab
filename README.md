@@ -54,6 +54,7 @@ page, `docs/index.html`; use the arrow keys).
 | Red Hat Edge Manager 1.4 | Fleets, devices, staged rollout, AAP as its login | `edge/playbooks/30-rhem.yml`, `60-fleets.yml` |
 | Red Hat Enterprise Linux 9 image mode (bootc), greenboot | The kits' signed OS image with the app as quadlets; automatic rollback | `edge/playbooks/40-images.yml`, `50-kits.yml`; `edge/images/` |
 | GitLab, SonarQube, HashiCorp Vault with External Secrets (not Red Hat) | Source and change record, quality gate, secrets | `lab/ai-lab/platform/10-supply-chain.sh` |
+| Sonatype Nexus Repository Community Edition (not Red Hat; certified operator, no license) | The Maven repository manager: Red Hat Lightwell builds hosted, Maven Central proxied, one group for the build (the build moves to it in issue #3) | `bin/nexus-repo.py` |
 
 The supply-chain products come from the public Argo CD charts of the OpenShift Advanced App Platform demo
 ([redhat-ads-tech/ocp-app-platform-demo-helm](https://github.com/redhat-ads-tech/ocp-app-platform-demo-helm)),
