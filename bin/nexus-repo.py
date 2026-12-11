@@ -14,10 +14,12 @@ in its own namespace, one instance in Community Edition mode (no license, embedd
                          read-only user for builds (Secret nexus-build-reader). Safe to rerun.
   seed <g:a:v>           copies <artifact>-<version>.jar and .pom from GitLab fleet/maven-mirror into lightwell-remediated
   check                  a throwaway pod resolves the Lightwell driver and the community 42.3.3 through maven-public
+  build-settings         points the fleet-readiness build at maven-public: Secret maven-settings (mirrorOf *, the
+                         read-only login); the GitLab mirror settings are kept as maven-settings-gitlab
 
 Passwords go straight into Secrets and are never printed. Hosts come from the cluster at run time.
 
-Usage: bin/nexus-repo.py install|check --lab <name>  |  bin/nexus-repo.py seed <g:a:v> --lab <name>
+Usage: bin/nexus-repo.py install|check|build-settings --lab <name>  |  bin/nexus-repo.py seed <g:a:v> --lab <name>
 """
 import argparse
 import base64
@@ -28,6 +30,7 @@ import sys
 import time
 import urllib.request
 import uuid
+from xml.sax.saxutils import escape
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("deploy", REPO / "bin" / "deploy-fleet-readiness.py")
@@ -232,9 +235,30 @@ def check(lab):
         raise SystemExit(f"check pod ended {phase}")
 
 
+BUILD_NS = "fleet-readiness-build"
+
+
+def build_settings(lab):
+    """Point the build's Secret maven-settings at maven-public (mirrorOf *), keeping the earlier one as maven-settings-gitlab."""
+    have = lab.oc("get", "secret", "-n", BUILD_NS, "--ignore-not-found", "-o", "name", json_out=False)
+    if "secret/maven-settings-gitlab" not in have and "secret/maven-settings" in have:
+        old = lab.oc("get", "secret", "maven-settings", "-n", BUILD_NS, "-o", "json")
+        lab.oc_apply({"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "data": old["data"],
+                      "metadata": {"name": "maven-settings-gitlab", "namespace": BUILD_NS}})
+        print(f"  secret {BUILD_NS}/maven-settings-gitlab: the GitLab mirror settings, kept")
+    user, password = secret_value(lab, "nexus-build-reader", "username"), secret_value(lab, "nexus-build-reader", "password")
+    xml = ("<settings>\n  <servers>\n    <server><id>nexus</id><username>{u}</username><password>{p}</password></server>\n"
+           "  </servers>\n  <mirrors>\n    <mirror><id>nexus</id><mirrorOf>*</mirrorOf>"
+           "<url>http://{svc}.{ns}.svc/repository/{grp}/</url></mirror>\n  </mirrors>\n</settings>\n"
+           ).format(u=escape(user), p=escape(password), svc=SERVICE, ns=NS, grp=GROUP_REPO)
+    lab.oc_apply({"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "stringData": {"settings.xml": xml},
+                  "metadata": {"name": "maven-settings", "namespace": BUILD_NS, "labels": {"app.kubernetes.io/part-of": "fleet-readiness"}}})
+    print(f"  secret {BUILD_NS}/maven-settings: every Maven request goes to {GROUP_REPO} as {READER}")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=("install", "seed", "check"))
+    ap.add_argument("command", choices=("install", "seed", "check", "build-settings"))
     ap.add_argument("gav", nargs="?")
     ap.add_argument("--lab", required=True, help="lab name: ~/.kube/lab-<name>.config")
     args = ap.parse_args()
@@ -243,6 +267,9 @@ def main():
     lab = labcore.Lab(args.lab, str(REPO))
     if args.command == "check":
         check(lab)
+        return
+    if args.command == "build-settings":
+        build_settings(lab)
         return
     install_operator(lab)
     ensure_secret(lab, "nexus-initial", {"password": secrets.token_urlsafe(24)})
