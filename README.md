@@ -126,6 +126,9 @@ issues and pull requests are welcome.
 - `tools/leak-scan.py` runs on every commit and in CI, and fails on a token, an internal link, a name from a
   local deny list, or an em dash.
 - `python3 -m pytest tests` and `python3 tools/test-leak-scan.py` run offline.
+- CI (`.github/workflows/tests.yml`) also runs, with no cluster: pytest, the app's Maven tests, and the
+  `change/` patch checks `tools/test-agentic-patches.py` and `tools/test-change-patches.py`. The live
+  SonarQube gate stays in `tools/verify-change.sh`.
 
 ## License
 
