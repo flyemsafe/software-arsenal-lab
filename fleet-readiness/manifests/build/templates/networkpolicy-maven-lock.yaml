@@ -1,11 +1,20 @@
 {{- if .Values.mavenMirror.enforce }}
+# The Maven egress lock: the pods that run Maven (build, spec tests, Sonar scan) reach DNS and the cluster's own
+# private addresses only, so Maven Central and every other internet repository are out of reach and the only way
+# to a Maven artifact is the in-cluster repository manager (Nexus maven-public, through its Service).
+# Scoped to those tasks: the other pipeline steps (git clone and image push through routes, the SBOM and Conforma
+# tools they download, TPA, Rekor) keep their egress.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: maven-mirror-egress-lock
   namespace: {{ .Values.namespace }}
 spec:
-  podSelector: {}
+  podSelector:
+    matchExpressions:
+      - key: tekton.dev/task
+        operator: In
+        values: [maven-build-secured, spec-tests-secured, sonar-scan-secured]
   policyTypes:
     - Egress
   egress:
@@ -14,6 +23,10 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+        - protocol: UDP
+          port: 5353
+        - protocol: TCP
+          port: 5353
     - to:
         - ipBlock:
             cidr: 10.0.0.0/8

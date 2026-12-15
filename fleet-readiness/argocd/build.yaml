@@ -28,6 +28,10 @@ spec:
         cluster_subdomain: "{{ cluster_subdomain }}"
         sonarqube:
           dashboardUrl: "https://{{ sonarqube_host }}"
+        # true once Secret maven-settings sends every Maven request to one mirror (bin/nexus-repo.py build-settings):
+        # the build then refuses to run without it and its Maven pods cannot reach the internet.
+        mavenMirror:
+          enforce: {{ maven_lock }}
   syncPolicy:
     automated:
       prune: true

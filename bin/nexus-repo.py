@@ -15,16 +15,21 @@ in its own namespace, one instance in Community Edition mode (no license, embedd
   seed <g:a:v>           copies <artifact>-<version>.jar and .pom from GitLab fleet/maven-mirror into lightwell-remediated
   check                  a throwaway pod resolves the Lightwell driver and the community 42.3.3 through maven-public
   build-settings         points the fleet-readiness build at maven-public: Secret maven-settings (mirrorOf *, the
-                         read-only login); the GitLab mirror settings are kept as maven-settings-gitlab
+                         read-only login); the GitLab mirror settings are kept as maven-settings-gitlab. Creates the
+                         build namespace when it is not there yet, so it can run before bin/deploy-fleet-readiness.py
+                         (which then turns on the chart's Maven egress lock, mavenMirror.enforce)
+  verify-build           reads the newest maven-build TaskRun log and lists where each Maven download came from;
+                         fails when any came from somewhere other than Nexus
 
 Passwords go straight into Secrets and are never printed. Hosts come from the cluster at run time.
 
-Usage: bin/nexus-repo.py install|check|build-settings --lab <name>  |  bin/nexus-repo.py seed <g:a:v> --lab <name>
+Usage: bin/nexus-repo.py install|check|build-settings|verify-build --lab <name>  |  bin/nexus-repo.py seed <g:a:v> --lab <name>
 """
 import argparse
 import base64
 import importlib.util
 import pathlib
+import re
 import secrets
 import sys
 import time
@@ -240,6 +245,9 @@ BUILD_NS = "fleet-readiness-build"
 
 def build_settings(lab):
     """Point the build's Secret maven-settings at maven-public (mirrorOf *), keeping the earlier one as maven-settings-gitlab."""
+    # The build chart's Argo CD Application creates this namespace too (CreateNamespace=true and a Namespace in the
+    # chart); creating it first lets the Secret exist before the first push pipeline runs.
+    lab.oc_apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": BUILD_NS}})
     have = lab.oc("get", "secret", "-n", BUILD_NS, "--ignore-not-found", "-o", "name", json_out=False)
     if "secret/maven-settings-gitlab" not in have and "secret/maven-settings" in have:
         old = lab.oc("get", "secret", "maven-settings", "-n", BUILD_NS, "-o", "json")
@@ -256,9 +264,52 @@ def build_settings(lab):
     print(f"  secret {BUILD_NS}/maven-settings: every Maven request goes to {GROUP_REPO} as {READER}")
 
 
+BUILD_TASK = "maven-build-secured"
+DOWNLOADED = re.compile(r"Downloaded from ([^:\s]+): (\S+)")
+
+
+def download_sources(log):
+    """Repository id to download count, from the "Downloaded from <id>: <url>" lines of a Maven log."""
+    counts = {}
+    for repo_id, _ in DOWNLOADED.findall(log):
+        counts[repo_id] = counts.get(repo_id, 0) + 1
+    return counts
+
+
+def verify_build(lab):
+    """Every maven-build TaskRun whose pod is still there read the Maven artifacts it downloaded through Nexus.
+
+    The build keeps a Maven cache on a volume, so on a fresh lab the first build downloads everything and later ones
+    download little or nothing: every run is read, not only the newest."""
+    runs = lab.oc("get", "taskrun", "-n", BUILD_NS, "-l", f"tekton.dev/task={BUILD_TASK}", "-o", "json")["items"]
+    total, others = {}, {}
+    for run in sorted(runs, key=lambda r: r["metadata"]["creationTimestamp"]):
+        name, pod = run["metadata"]["name"], run.get("status", {}).get("podName")
+        r = lab.oc("logs", pod, "-n", BUILD_NS, "--all-containers", json_out=False, check=False, timeout=300) if pod else None
+        if r is None or r.returncode != 0:
+            print(f"  TaskRun {name}: no log (pod gone)")
+            continue
+        counts = download_sources(r.stdout)
+        print(f"  TaskRun {name}: " +
+              (", ".join(f"{n} from {k}" for k, n in sorted(counts.items())) or "no downloads (all from the Maven cache)"))
+        for k, n in counts.items():
+            total[k] = total.get(k, 0) + n
+            if k != "nexus":
+                others[k] = others.get(k, 0) + n
+    if not runs:
+        raise SystemExit(f"no {BUILD_TASK} TaskRun in {BUILD_NS} yet: run a release first")
+    if others:
+        raise SystemExit(f"downloads that did not come through Nexus: {others}")
+    if total.get("nexus"):
+        print(f"  every one of {total['nexus']} Maven downloads came through Nexus")
+    else:
+        print("  no log shows a download, so none proves the route (the Maven cache had everything); to prove it,"
+              f" empty the maven-cache volume in {BUILD_NS} and run a release")
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("command", choices=("install", "seed", "check", "build-settings"))
+    ap.add_argument("command", choices=("install", "seed", "check", "build-settings", "verify-build"))
     ap.add_argument("gav", nargs="?")
     ap.add_argument("--lab", required=True, help="lab name: ~/.kube/lab-<name>.config")
     args = ap.parse_args()
@@ -270,6 +321,9 @@ def main():
         return
     if args.command == "build-settings":
         build_settings(lab)
+        return
+    if args.command == "verify-build":
+        verify_build(lab)
         return
     install_operator(lab)
     ensure_secret(lab, "nexus-initial", {"password": secrets.token_urlsafe(24)})

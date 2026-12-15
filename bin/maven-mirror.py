@@ -13,7 +13,7 @@ anything that must not be public does not go in them.
 
 The deploy token goes straight into the Secret and is never printed. Hosts come from the cluster at run time.
 
-Usage: bin/maven-mirror.py upload <g:a:v> <dir> | settings
+Usage: bin/maven-mirror.py upload <g:a:v> <dir> | settings [--lock]   [--lab <name>, default adv-app-platform]
 """
 import importlib.util
 import json
@@ -130,11 +130,19 @@ def settings(lab, gl, pid, gitlab_host, mirror_all=False):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if a != "--lock"]
-    mirror_all = "--lock" in sys.argv[1:]
+    argv = sys.argv[1:]
+    lab_name = "adv-app-platform"
+    if "--lab" in argv:
+        i = argv.index("--lab")
+        if i + 1 >= len(argv):
+            raise SystemExit(__doc__)
+        lab_name = argv[i + 1]
+        argv = argv[:i] + argv[i + 2:]
+    args = [a for a in argv if a != "--lock"]
+    mirror_all = "--lock" in argv
     if len(args) < 1 or args[0] not in ("upload", "settings") or (args[0] == "upload" and len(args) != 3):
         raise SystemExit(__doc__)
-    lab = labcore.Lab("adv-app-platform", str(REPO))
+    lab = labcore.Lab(lab_name, str(REPO))
     f = deploy.facts(lab)
     gl = deploy.GitLab(f["gitlab_host"], lab.secret("gitlab", "root-user-personal-token", "token"))
     pid = ensure_project(gl)
