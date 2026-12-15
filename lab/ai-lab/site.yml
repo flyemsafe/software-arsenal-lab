@@ -15,8 +15,11 @@
 #   8. what an invited colleague gets: trusted certificates and guest sign-ins checked (guests/40-check-guest-logins.py)
 # Each step is idempotent; rerun the whole file after any failure.
 #   KUBECONFIG=~/.kube/lab-ai-lab.config ansible-playbook lab/ai-lab/site.yml
-# To host the Red Hat Lightwell build of the PostgreSQL JDBC driver in Nexus, pass the folder that holds its jar and
-# pom (postgresql-42.3.3.rhlw-00006.jar and .pom); without it Nexus still proxies Maven Central for the build:
+# To proxy Red Hat Lightwell in Nexus (lightwell-remediated), export a Lightwell registry service account first;
+# Nexus then fetches the driver and its provenance bundle from Lightwell and keeps a CycloneDX link beside it:
+#   LIGHTWELL_USER='<number>|<name>' LIGHTWELL_TOKEN=<token> ... ansible-playbook lab/ai-lab/site.yml
+# Without one, pass the folder that holds the driver's jar and pom (postgresql-42.3.3.rhlw-00006.jar and .pom) to
+# host a hand copy instead (lightwell-seeded); with neither, Nexus still proxies Maven Central for the build:
 #   ... ansible-playbook lab/ai-lab/site.yml -e lightwell_dir=<folder>
 # Then the guide for invited colleagues, written outside the repo (it carries the guest password):
 #   KUBECONFIG=~/.kube/lab-ai-lab.config lab/ai-lab/guests/30-guest-guide.py <folder>
@@ -30,6 +33,7 @@
     repo: "{{ playbook_dir | dirname | dirname }}"
     lab_name: "{{ kubeconfig | basename | regex_replace('^lab-(.*)\\.config$', '\\1') }}"
     lightwell_dir: ""
+    lightwell_proxy: "{{ lookup('ansible.builtin.env', 'LIGHTWELL_TOKEN') | length > 0 }}"
     lightwell_gav: org.postgresql:postgresql:42.3.3.rhlw-00006
     supply_chain_apps: [catalog-sources, vault, external-secrets, openshift-pipelines, tekton-chains-config, gitlab,
                         quay, sonarqube, acs, trusted-artifact-signer, trusted-profile-analyzer-prerequisites,
@@ -170,7 +174,12 @@
       changed_when: false
 
     # 5. Fleet Readiness, its Maven packages through Nexus Repository
-    - name: Nexus Repository (operator, instance, lightwell-remediated first in maven-public, read-only build login)
+    - name: Lightwell service account for the Nexus proxy (from LIGHTWELL_USER and LIGHTWELL_TOKEN)
+      ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py lightwell-login --lab {{ lab_name }}"
+      when: lightwell_proxy | bool
+      no_log: true
+
+    - name: Nexus Repository (operator, instance, the Lightwell repositories first in maven-public, read-only build login)
       ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py install --lab {{ lab_name }}"
 
     - name: Lightwell build in the GitLab Maven mirror
@@ -182,9 +191,13 @@
       ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py seed {{ lightwell_gav }} --lab {{ lab_name }}"
       when: lightwell_dir | length > 0
 
+    - name: The Lightwell driver and its provenance cached through the proxy, with a CycloneDX link beside them
+      ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py sbom {{ lightwell_gav }} --lab {{ lab_name }}"
+      when: lightwell_proxy | bool or lightwell_dir | length > 0
+
     - name: A pod resolves the Lightwell and community drivers through maven-public
       ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py check --lab {{ lab_name }}"
-      when: lightwell_dir | length > 0
+      when: lightwell_proxy | bool or lightwell_dir | length > 0
       changed_when: false
 
     # Before the first deploy, so the first push pipeline already reads Nexus; the deploy then sees settings that
