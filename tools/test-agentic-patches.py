@@ -58,7 +58,8 @@ def run_mvn(app_dir, extra_args):
         return subprocess.run(cmd, cwd=app_dir, capture_output=True, text=True)
     M2_CACHE.mkdir(parents=True, exist_ok=True)
     cmd = [
-        "podman", "run", "--rm",
+        # The JDK image runs as a non-root user that cannot write the mounted /work and /m2.
+        "podman", "run", "--rm", "--user", "0",
         "-v", f"{app_dir}:/work:Z",
         "-v", f"{M2_CACHE}:/m2:Z",
         "-w", "/work",

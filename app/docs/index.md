@@ -14,13 +14,13 @@ the link returns.
 
 | | |
 |---|---|
-| Owner | `user:default/{{ tenant }}` |
+| Owner | `group:default/devteam1` |
 | System | `fleet-readiness` (domain `sustainment`) |
 | Runtime | Quarkus on Java 17, PostgreSQL |
-| API | `fleet-readiness-api-{{ tenant }}` (OpenAPI 3) |
-| Source | GitLab `{{ tenant }}/fleet-readiness` |
-| Deployment config | GitLab `{{ tenant }}/fleet-readiness-manifests` (Helm values per environment) |
-| Environments | `{{ tenant }}-fleet-readiness-dev` (every push to main), `{{ tenant }}-fleet-readiness-prod` (release tags, by merge request) |
+| API | `fleet-readiness-api` (OpenAPI 3) |
+| Source | GitLab `fleet/fleet-readiness` |
+| Deployment config | GitLab `fleet/fleet-readiness-manifests` (Helm values per environment) |
+| Environments | `fleet-readiness-dev` (every push to main), `fleet-readiness-prod` (release tags, by merge request) |
 
 ## Terms
 

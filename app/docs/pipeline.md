@@ -20,11 +20,11 @@ OpenShift Pipelines runs `fleet-readiness-push`:
 1. Merge to `main` and create a tag such as `1.1`.
 2. The tag starts `fleet-readiness-tag-promote`: clone, `mvn package`, build the image tagged
    `1.1`, then `open-prod-pr`.
-3. `open-prod-pr` changes one line in `{{ tenant }}/fleet-readiness-manifests`,
+3. `open-prod-pr` changes one line in `fleet/fleet-readiness-manifests`,
    `app/values/values-prod.yaml`, from the old tag to `1.1`, and opens a merge request. If
    production already runs that tag (the first tag, `1.0`), it changes nothing and stops.
 4. A reviewer with release authority merges it. OpenShift GitOps (Argo CD) syncs
-   `{{ tenant }}-fleet-readiness-prod` to the new tag.
+   `fleet-readiness-prod` to the new tag.
 
 Nothing deploys to production except a merged change to the manifests repository, so every
 production change has a reviewer, a commit and a revert path.

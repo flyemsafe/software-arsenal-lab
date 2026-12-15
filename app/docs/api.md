@@ -1,7 +1,7 @@
 # API
 
 The full contract is the OpenAPI file `openapi.yaml` at the root of the repository. Developer
-Hub shows it on the **Definition** tab of the `fleet-readiness-api-{{ tenant }}` entity. A test
+Hub shows it on the **Definition** tab of the `fleet-readiness-api` entity. A test
 (`OpenApiContractTest`) calls every path in that file, so the published contract and the running
 service cannot drift apart silently.
 
