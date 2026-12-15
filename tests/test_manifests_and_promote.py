@@ -162,5 +162,50 @@ class SupplyChainManifestsAndPromoteTests(unittest.TestCase):
                 self.assertTrue(any(d is not None for d in docs), f"empty YAML in {path.relative_to(REPO)}")
 
 
+    def test_techdocs_have_no_template_placeholders(self):
+        # bin/deploy-fleet-readiness.py pushes app/ to GitLab as is, so TechDocs publishes these
+        # pages without rendering. They must name the lab's real entities, not {{ placeholders }}.
+        catalog = list(yaml.safe_load_all(strip_helm_placeholders(
+            (REPO / "fleet-readiness" / "catalog-info.yaml").read_text(encoding="utf-8"))))
+        names = {d["metadata"]["name"] for d in catalog}
+        for path in sorted((REPO / "app" / "docs").rglob("*.md")):
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("{{", text, f"unrendered placeholder in {path.relative_to(REPO)}")
+        index = (REPO / "app" / "docs" / "index.md").read_text(encoding="utf-8")
+        owner = next(d for d in catalog if d["kind"] == "Component")["spec"]["owner"]
+        self.assertIn(f"`{owner}`", index)
+        self.assertIn("fleet-readiness-api", names)
+        self.assertIn("`fleet-readiness-api`", index)
+        self.assertIn("gitlab.com/project-slug: fleet/fleet-readiness",
+                      (REPO / "fleet-readiness" / "catalog-info.yaml").read_text(encoding="utf-8"))
+        self.assertIn("GitLab `fleet/fleet-readiness`", index)
+
+        argocd = (REPO / "fleet-readiness" / "argocd")
+        for env in ("dev", "prod"):
+            self.assertIn(f"namespace: fleet-readiness-{env}", (argocd / f"{env}.yaml").read_text(encoding="utf-8"))
+            self.assertIn(f"`fleet-readiness-{env}`", index)
+
+    def test_containerized_maven_runs_as_root(self):
+        # The ubi9 OpenJDK image runs as a non-root user that cannot write the mounted /work and /m2.
+        mod = load_module_with_stub_labcore("tap", REPO / "tools" / "test-agentic-patches.py")
+        seen = {}
+
+        def fake_run(cmd, **kw):
+            seen["cmd"] = cmd
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        orig_which, orig_run = mod.shutil.which, mod.subprocess.run
+        mod.shutil.which = lambda name: None
+        mod.subprocess.run = fake_run
+        try:
+            mod.run_mvn(pathlib.Path("/tmp/app"), ["test"])
+        finally:
+            mod.shutil.which, mod.subprocess.run = orig_which, orig_run
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[:2], ["podman", "run"])
+        self.assertIn("--user", cmd)
+        self.assertEqual(cmd[cmd.index("--user") + 1], "0")
+        self.assertLess(cmd.index("--user"), cmd.index(mod.JDK_IMAGE))
+
 if __name__ == "__main__":
     unittest.main()
