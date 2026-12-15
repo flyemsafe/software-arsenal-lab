@@ -5,14 +5,19 @@
 #   3. the Advanced App Platform supply chain from its upstream charts: GitLab, Quay, SonarQube, Vault,
 #      Pipelines with Chains, ACS, TAS, TPA, rhdh-gitops (platform/)
 #   4. Developer Hub 2.1 with the Intelligent Assistant on the lab's model and its MCP tools (rhdh21/)
-#   5. Fleet Readiness through that supply chain: deployed, then its prod release tagged, signed, scanned and
-#      promoted (deploy-fleet-readiness.py and promote-release.py in bin/)
+#   5. Fleet Readiness through that supply chain: Nexus Repository first (bin/nexus-repo.py: Lightwell builds hosted,
+#      Maven Central proxied, the build's Maven settings pointed at it), then deployed with Maven egress locked to
+#      Nexus, then its prod release tagged, signed, scanned and promoted (deploy-fleet-readiness.py and
+#      promote-release.py in bin/)
 #   6. guest logins (guests/), the model in every Dev Spaces workspace, then internet egress blocked for the hub
 #      and workspaces
 #   7. the edge lab: AAP 2.7 with EDA, Edge Manager 1.4 and four image-mode kits (edge/bin/lab up, then verify)
 #   8. what an invited colleague gets: trusted certificates and guest sign-ins checked (guests/40-check-guest-logins.py)
 # Each step is idempotent; rerun the whole file after any failure.
 #   KUBECONFIG=~/.kube/lab-ai-lab.config ansible-playbook lab/ai-lab/site.yml
+# To host the Red Hat Lightwell build of the PostgreSQL JDBC driver in Nexus, pass the folder that holds its jar and
+# pom (postgresql-42.3.3.rhlw-00006.jar and .pom); without it Nexus still proxies Maven Central for the build:
+#   ... ansible-playbook lab/ai-lab/site.yml -e lightwell_dir=<folder>
 # Then the guide for invited colleagues, written outside the repo (it carries the guest password):
 #   KUBECONFIG=~/.kube/lab-ai-lab.config lab/ai-lab/guests/30-guest-guide.py <folder>
 - name: Unified booth lab on the AI lab
@@ -24,6 +29,8 @@
     here: "{{ playbook_dir }}"
     repo: "{{ playbook_dir | dirname | dirname }}"
     lab_name: "{{ kubeconfig | basename | regex_replace('^lab-(.*)\\.config$', '\\1') }}"
+    lightwell_dir: ""
+    lightwell_gav: org.postgresql:postgresql:42.3.3.rhlw-00006
     supply_chain_apps: [catalog-sources, vault, external-secrets, openshift-pipelines, tekton-chains-config, gitlab,
                         quay, sonarqube, acs, trusted-artifact-signer, trusted-profile-analyzer-prerequisites,
                         trusted-profile-analyzer, rhdh-gitops, amq-streams, noobaa-mcg, keycloak-backstage-realm]
@@ -162,7 +169,29 @@
       ansible.builtin.command: oc rollout status deployment/backstage-developer-hub -n rhdh21 --timeout=20m
       changed_when: false
 
-    # 5. Fleet Readiness
+    # 5. Fleet Readiness, its Maven packages through Nexus Repository
+    - name: Nexus Repository (operator, instance, lightwell-remediated first in maven-public, read-only build login)
+      ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py install --lab {{ lab_name }}"
+
+    - name: Lightwell build in the GitLab Maven mirror
+      ansible.builtin.command: >-
+        {{ repo }}/bin/maven-mirror.py upload {{ lightwell_gav }} {{ lightwell_dir }} --lab {{ lab_name }}
+      when: lightwell_dir | length > 0
+
+    - name: Lightwell build seeded into Nexus
+      ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py seed {{ lightwell_gav }} --lab {{ lab_name }}"
+      when: lightwell_dir | length > 0
+
+    - name: A pod resolves the Lightwell and community drivers through maven-public
+      ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py check --lab {{ lab_name }}"
+      when: lightwell_dir | length > 0
+      changed_when: false
+
+    # Before the first deploy, so the first push pipeline already reads Nexus; the deploy then sees settings that
+    # mirror every request and turns on the build's Maven egress lock.
+    - name: Fleet Readiness build reads every Maven artifact through Nexus maven-public
+      ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py build-settings --lab {{ lab_name }}"
+
     - name: Fleet Readiness through the supply chain
       ansible.builtin.command: >-
         {{ repo }}/bin/deploy-fleet-readiness.py --lab {{ lab_name }}
@@ -172,6 +201,10 @@
         {{ repo }}/bin/promote-release.py
         {{ (lookup('ansible.builtin.file', repo + '/fleet-readiness/manifests/app/values/values-prod.yaml')
         | from_yaml).image.tag }} --lab {{ lab_name }}
+
+    - name: The release build downloaded every Maven artifact through Nexus
+      ansible.builtin.command: "{{ repo }}/bin/nexus-repo.py verify-build --lab {{ lab_name }}"
+      changed_when: false
 
     # 6. Guest logins, then the model and egress block in every Dev Spaces namespace (the guests' included)
     - name: Guest logins (view-only, plus a Dev Spaces namespace each)

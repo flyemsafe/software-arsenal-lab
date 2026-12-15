@@ -11,7 +11,9 @@ Each step is idempotent, so the script can be re-run after a fix:
      and prod namespaces pull without a secret).
   3. Vault: creates kv/secrets/fleet-readiness/webhook-secret (the GitLab webhook secret the build chart's
      ExternalSecret reads) inside the vault pod when it is missing, so the value never leaves the cluster.
-     Argo CD: applies the three Applications in fleet-readiness/argocd to the rhdh-gitops instance.
+     Argo CD: applies the three Applications in fleet-readiness/argocd to the rhdh-gitops instance. The build's
+     Maven egress lock (mavenMirror.enforce) is on when Secret maven-settings already mirrors every Maven
+     request (bin/nexus-repo.py build-settings), off otherwise.
   4. Waits for the build Application to sync and its job to register the GitLab webhook.
   5. Pushes the app (this repo's app/, tracked files only, with this lab's catalog-info.yaml)
      to fleet/fleet-readiness when that project is empty; otherwise brings its catalog-info.yaml up
@@ -63,6 +65,15 @@ def facts(lab):
         "sonarqube_host": route("sonarqube", "sonarqube"),
         "cluster_subdomain": lab.oc("get", "ingresses.config.openshift.io", "cluster", "-o", "json")["spec"]["domain"],
     }
+
+
+def maven_mirror_all(lab):
+    """Secret maven-settings in the build namespace sends every Maven request to one mirror (mirrorOf *)."""
+    r = lab.oc("get", "secret", "maven-settings", "-n", "fleet-readiness-build", "-o", "jsonpath={.data.settings\\.xml}",
+               check=False)
+    if r.returncode != 0 or not r.stdout:
+        return False
+    return "<mirrorOf>*</mirrorOf>" in base64.b64decode(r.stdout).decode()
 
 
 def render(text, f):
@@ -253,6 +264,8 @@ def main():
 
     print("3. Vault and Argo CD")
     ensure_webhook_secret(lab)
+    f = {**f, "maven_lock": "true" if maven_mirror_all(lab) else "false"}
+    print(f"  Maven egress lock: {'on (every Maven request goes to one mirror)' if f['maven_lock'] == 'true' else 'off'}")
     for name in ("build", "dev", "prod"):
         out = lab.oc("apply", "-f", "-", stdin=render((REPO / "fleet-readiness" / "argocd" / f"{name}.yaml").read_text(), f),
                      json_out=False)
