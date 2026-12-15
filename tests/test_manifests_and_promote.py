@@ -82,6 +82,29 @@ class SupplyChainManifestsAndPromoteTests(unittest.TestCase):
         sonar_task = (build_tpl / "tekton-task-sonar-scan.yaml").read_text(encoding="utf-8")
         self.assertIn("REQUIRE_MIRROR_SETTINGS", sonar_task)
 
+    def test_maven_lock_covers_only_the_maven_tasks(self):
+        build_tpl = REPO / "fleet-readiness" / "manifests" / "build" / "templates"
+        netpol = yaml.safe_load(strip_helm_placeholders((build_tpl / "networkpolicy-maven-lock.yaml").read_text(encoding="utf-8")))
+        selected = netpol["spec"]["podSelector"]["matchExpressions"][0]
+        self.assertEqual(selected["key"], "tekton.dev/task")
+        maven_tasks = set()
+        for path in build_tpl.glob("tekton-task-*.yaml"):
+            text = path.read_text(encoding="utf-8")
+            if re.search(r"^\s*mvn\b", text, re.M):
+                maven_tasks.add(yaml.safe_load(strip_helm_placeholders(text))["metadata"]["name"])
+        self.assertEqual(set(selected["values"]), maven_tasks, "the lock must select every task that runs mvn, and only those")
+
+        build_app = (REPO / "fleet-readiness" / "argocd" / "build.yaml").read_text(encoding="utf-8")
+        self.assertIn("enforce: {{ maven_lock }}", build_app)
+
+    def test_nexus_build_log_sources(self):
+        nexus = load_module_with_stub_labcore("nexus_repo", REPO / "bin" / "nexus-repo.py")
+        log = ("[INFO] Downloaded from nexus: http://svc.nexus.svc/repository/maven-public/a/b/1/b-1.pom (2 kB at 9 kB/s)\n"
+               "[INFO] Downloading from nexus: http://svc.nexus.svc/repository/maven-public/a/c/1/c-1.jar\n"
+               "[INFO] Downloaded from nexus: http://svc.nexus.svc/repository/maven-public/a/c/1/c-1.jar (1 MB at 9 MB/s)\n"
+               "[INFO] Downloaded from central: https://repo.maven.apache.org/maven2/x/y/1/y-1.pom (1 kB at 3 kB/s)\n")
+        self.assertEqual(nexus.download_sources(log), {"nexus": 2, "central": 1})
+
     def test_conforma_policy_and_promote_release_evidence_checks(self):
         build_tpl = REPO / "fleet-readiness" / "manifests" / "build" / "templates"
         conforma_text = (build_tpl / "tekton-task-conforma-validate.yaml").read_text(encoding="utf-8")
